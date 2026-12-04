@@ -38,8 +38,11 @@ them into a Postgres read model the frontend can query.
 | `GET /api/grants/{id}` | one grant with escrowed amount |
 | `GET /api/grants/{id}/terms` | every term, defaulting to `pending` like the contract |
 | `GET /api/activity?limit=&cursor=` | raw event audit feed, keyset-paginated on `(ledger, seen_at)` |
+| `GET /api/activity/stream` | Server-Sent Events stream of live activity (text/event-stream) |
 | `GET /api/stats` | protocol counters |
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
+| `GET /openapi.json` | OpenAPI 3.1 description of every route above; a drift test keeps it in sync |
+| `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request-duration histogram) |
 
 ### List pagination
 
