@@ -1,0 +1,55 @@
+name: Keep demo backend warm
+
+# Render's free tier spins a web service down after ~15 minutes without inbound
+# traffic; the next visitor then waits out a cold start. A light scheduled ping
+# keeps the public demo instance responsive between visits.
+#
+# This is best-effort: GitHub's scheduled runs can lag under load, and a ping
+# cannot revive a service that is suspended (free monthly-hours cap) or failing
+# its health check (e.g. an expired free database). It only prevents idle
+# spin-down. The frontend independently bounds its backend calls, so even a
+# missed window degrades to an empty state rather than a 504. For firmer uptime,
+# point an external pinger (e.g. UptimeRobot) at the same URL.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *" # every ~10 minutes (GitHub may run it late)
+  workflow_dispatch: {}
+
+# A cold start can take a while; don't let pings pile up on top of each other.
+concurrency:
+  group: keep-warm
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping /healthz
+        env:
+          # Override in repo settings → Variables without editing this file.
+          KEEP_WARM_URL: ${{ vars.KEEP_WARM_URL }}
+        run: |
+          url="${KEEP_WARM_URL:-https://tuitio-backend-tbke.onrender.com/healthz}"
+          echo "Pinging $url"
+          # Retry through a cold start: a spun-down instance answers 503 until
+          # it is up, so retry on any transient error for up to ~2 minutes.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            --connect-timeout 15 --max-time 120 \
+            --retry 6 --retry-delay 10 --retry-all-errors \
+            "$url" || echo "000")
+          echo "Last status: HTTP $code"
+          case "$code" in
+            2*|3*)
+              echo "Backend is warm." ;;
+            *)
+              # Don't fail the scheduled job — a red run every 10 minutes would
+              # be pure noise. Surface it as a warning instead; a persistent
+              # non-2xx means the service needs attention in the Render
+              # dashboard (suspended, mid-deploy, or an unhealthy database).
+              echo "::warning::Backend did not return a healthy status (last: HTTP $code). Check the Render dashboard." ;;
+          esac

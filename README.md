@@ -122,6 +122,16 @@ A Render blueprint is included ([render.yaml](render.yaml)): web service from
 the Dockerfile plus a co-located Postgres, wired with the internal connection
 string.
 
+The demo runs on Render's free tier, which spins the service down after about
+15 minutes of inactivity, so the first request afterwards pays a cold start. A
+scheduled [keep-warm workflow](.github/workflows/keep-warm.yml) pings the
+service to limit that, and the frontend bounds its backend calls so a cold
+start degrades to an empty state rather than a 504. Set the repository variable
+`KEEP_WARM_URL` to the deployed `/healthz` URL to point the ping at your own
+instance (it defaults to the current demo). A ping cannot revive a service that
+is suspended or whose free database has expired — check the Render dashboard
+for that.
+
 ## Related repositories
 
 - [`tuitio-contract`](https://github.com/tetedu/tuitio-contract) — the Soroban contracts (Rust)
