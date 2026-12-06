@@ -261,8 +261,11 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	// Opening comment proves the stream is live to proxies that buffer the
-	// first bytes; it is not a data frame a client should parse.
-	io.WriteString(w, ": connected\n\n")
+	// first bytes; it is not a data frame a client should parse. A failed write
+	// means the client is already gone, so there is nothing left to stream.
+	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	ctx := r.Context()
@@ -278,9 +281,14 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			io.WriteString(w, "data: ")
-			w.Write(data)
-			io.WriteString(w, "\n\n")
+			// Write the whole SSE frame in one call so a failed write is caught:
+			// a broken connection should end the stream and release the broker
+			// subscription now, not spin until the request context cancels.
+			frame := append([]byte("data: "), data...)
+			frame = append(frame, '\n', '\n')
+			if _, err := w.Write(frame); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
