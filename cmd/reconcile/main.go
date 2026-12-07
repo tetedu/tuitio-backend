@@ -72,7 +72,10 @@ func main() {
 
 	if *asJSON {
 		out, _ := json.MarshalIndent(report, "", "  ")
-		os.Stdout.Write(append(out, '\n'))
+		if _, err := os.Stdout.Write(append(out, '\n')); err != nil {
+			slog.Default().Error("write report", "error", err)
+			os.Exit(1)
+		}
 	} else {
 		slog.Default().Info("reconcile complete", "report", report.String())
 		for _, d := range report.Drift {

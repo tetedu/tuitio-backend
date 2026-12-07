@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -270,5 +271,52 @@ func TestActivityStreamDeliversEvent(t *testing.T) {
 	}
 	if !strings.Contains(got, `"ledger":7`) {
 		t.Errorf("event missing ledger field: %s", got)
+	}
+}
+
+// failingWriter is a Flusher-capable ResponseWriter whose writes fail after a
+// set number of successes, standing in for a client that disconnected
+// mid-stream.
+type failingWriter struct {
+	header    http.Header
+	failAfter int
+	writes    int
+}
+
+func (f *failingWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = http.Header{}
+	}
+	return f.header
+}
+func (f *failingWriter) WriteHeader(int) {}
+func (f *failingWriter) Flush()          {}
+func (f *failingWriter) Write(b []byte) (int, error) {
+	f.writes++
+	if f.writes > f.failAfter {
+		return 0, errors.New("client gone")
+	}
+	return len(b), nil
+}
+
+// TestActivityStreamStopsWhenClientWriteFails ensures a broken connection ends
+// the stream instead of spinning. The request context never cancels here, so
+// before write errors were checked this handler would block forever; it must
+// now return promptly once a write fails.
+func TestActivityStreamStopsWhenClientWriteFails(t *testing.T) {
+	srv := &Server{broker: activity.NewBroker(16)}
+	req := httptest.NewRequest(http.MethodGet, "/api/activity/stream", nil)
+	w := &failingWriter{failAfter: 0} // fail on the opening ": connected" write
+
+	done := make(chan struct{})
+	go func() {
+		srv.activityStream(w, req)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("activityStream did not return after a failed client write")
 	}
 }
