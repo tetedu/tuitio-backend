@@ -124,7 +124,7 @@ func (r *Reader) Call(ctx context.Context, contractID, fn string, args ...xdr.Sc
 	if err != nil {
 		return zero, fmt.Errorf("simulate %s: %w", fn, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	var parsed simulateResponse
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {

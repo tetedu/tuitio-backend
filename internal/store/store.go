@@ -193,7 +193,9 @@ func (s *Store) Apply(ctx context.Context, events []Applied, cursor int64) error
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	// Rollback is a no-op once the transaction has committed, so its error on
+	// the happy path is intentionally ignored.
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	for _, e := range events {
 		if err := applyOne(ctx, tx, e); err != nil {
