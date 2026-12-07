@@ -359,6 +359,64 @@ func TestActivityStreamDeliversEvent(t *testing.T) {
 	}
 }
 
+// TestActivityStreamThroughFullChain is the production regression test: the SSE
+// stream must work through the full RoutesWithCORS middleware chain (request id,
+// logging, CORS, caching), not only through the bare Routes() mux. The cache
+// middleware used to wrap the stream in a buffering recorder that never flushed
+// and never returned, so the live endpoint hung and sent nothing even though
+// the bare-mux test passed.
+func TestActivityStreamThroughFullChain(t *testing.T) {
+	broker := activity.NewBroker(16)
+	srv := &Server{store: nil, broker: broker}
+	ts := httptest.NewServer(srv.RoutesWithCORS(nil))
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/activity/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	req = req.WithContext(ctx)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("content-type = %q, want text/event-stream", ct)
+	}
+
+	broker.Publish(activity.Event{
+		Ledger: 9, TxHash: "0xdef", Contract: "C", Event: "TermAttested",
+		Payload: json.RawMessage(`{"grant_id":2}`), SeenAt: time.Now(),
+	})
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	got := ""
+	deadline := time.After(3 * time.Second)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "data:") {
+			got = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for SSE event through the full chain")
+		default:
+		}
+	}
+	if !strings.Contains(got, "TermAttested") {
+		t.Errorf("event missing TermAttested: %q", got)
+	}
+}
+
 // failingWriter is a Flusher-capable ResponseWriter whose writes fail after a
 // set number of successes, standing in for a client that disconnected
 // mid-stream.
