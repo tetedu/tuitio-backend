@@ -61,6 +61,27 @@ the API stays fast as the index grows:
   activity), and the cursor encodes the last row's sort keys, so pages never
   skip or duplicate rows as the underlying data changes.
 
+## Verify in 3 minutes
+
+**Locally, with nothing to provision** — one command boots embedded Postgres, a
+testnet indexer and the API, so you can exercise the real endpoints:
+
+```bash
+go run ./cmd/devstack                 # API on :8080
+curl -s localhost:8080/api/stats      # protocol counters
+curl -s localhost:8080/openapi.json   # the full, drift-tested API contract
+```
+
+**Against the live demo** — the public instance runs on Render's free tier, so
+the first request after idle takes ~30–60 s to wake, and if the service is
+suspended or its free database has expired it stays down until redeployed (see
+[Deployment](#deployment)):
+
+```bash
+curl -s https://tuitio-backend-tbke.onrender.com/healthz
+curl -s https://tuitio-backend-tbke.onrender.com/api/stats
+```
+
 ## Quick start
 
 The fastest path runs the whole stack — embedded Postgres, testnet indexer,
