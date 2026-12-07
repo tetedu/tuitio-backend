@@ -159,8 +159,30 @@ service to limit that, and the frontend bounds its backend calls so a cold
 start degrades to an empty state rather than a 504. Set the repository variable
 `KEEP_WARM_URL` to the deployed `/healthz` URL to point the ping at your own
 instance (it defaults to the current demo). A ping cannot revive a service that
-is suspended or whose free database has expired — check the Render dashboard
-for that.
+is suspended or whose free database has expired — see the runbook below.
+
+### Recovering the demo database
+
+Render deletes a **free** Postgres 30 days after it is created. When that
+happens the service cannot resolve the database host and crash-loops on boot
+with `hostname resolving error: lookup dpg-… no such host`. (The connect-retry
+above only rides out a database that is *waking*; it cannot conjure a deleted
+one.) To recover:
+
+- **Blueprint re-sync (recommended).** Render Dashboard → Blueprints → the
+  Tuitio blueprint → Sync. Because [render.yaml](render.yaml) declares both the
+  service and the `tuitio-db` database and wires `DATABASE_URL` from it, Render
+  provisions a fresh Postgres, re-points `DATABASE_URL`, and redeploys. The
+  connect-retry rides out the new database coming online; the indexer then
+  backfills from `START_LEDGER` and `cmd/reconcile` rebuilds authoritative state
+  from the contracts.
+- **Manual.** Create a new free Postgres, copy its **internal** connection
+  string into the service's `DATABASE_URL`, and trigger a manual deploy.
+
+To avoid the 30-day expiry entirely, move to a paid Postgres, or point
+`DATABASE_URL` at a non-expiring external free tier (e.g. Neon, Supabase) and
+replace the blueprint's `fromDatabase` wiring with a `sync: false` value set in
+the dashboard.
 
 ## Related repositories
 
