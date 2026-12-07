@@ -30,7 +30,8 @@ them into a Postgres read model the frontend can query.
 | Endpoint | Description |
 |---|---|
 | `GET /` | service descriptor listing every endpoint |
-| `GET /healthz` | liveness + database check |
+| `GET /healthz` | liveness — process up and database reachable |
+| `GET /readyz` | readiness — database reachable *and* the indexer has synced recently (`503` with a `reason` otherwise) |
 | `GET /api/institutions?limit=&cursor=` | registered institutions, keyset-paginated on `(registered_at, address)` |
 | `GET /api/institutions/{address}` | one institution |
 | `GET /api/institutions/{address}/stats` | per-institution grant & term totals (grants_total, terms_released, terms_refunded, total_released, dispute_rate — a share of *attested* terms, since an unattested term has no recorded state to dispute) |
@@ -138,7 +139,9 @@ See [.env.example](.env.example): `DATABASE_URL`, `SOROBAN_RPC_URL`,
 tip; set below the first tracked event to backfill), `POLL_SECONDS`, `PORT`,
 `CACHE_MAX_AGE` (seconds of `Cache-Control` on `/api/*` GET responses, which
 also carry an `ETag` so conditional requests get `304`; `/healthz` and
-`/api/indexer` are always `no-store`).
+`/api/indexer` are always `no-store`), `READINESS_MAX_STALE_SECONDS` (how long
+the indexer may go without advancing before `/readyz` reports not-ready,
+default 120).
 
 ## Deployment
 

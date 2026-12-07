@@ -23,7 +23,7 @@ func TestRoutesAreWired(t *testing.T) {
 	srv := &Server{store: nil}
 	mux := srv.routesMux()
 	paths := []string{
-		"/healthz", "/api/institutions", "/api/institutions/GTEST",
+		"/healthz", "/readyz", "/api/institutions", "/api/institutions/GTEST",
 		"/api/institutions/GTEST/stats",
 		"/api/grants", "/api/grants/0", "/api/grants/0/terms",
 		"/api/activity", "/api/activity/stream", "/api/stats",
@@ -137,6 +137,91 @@ func TestInstitutionStatsNotFound(t *testing.T) {
 
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("status = %d, want 404", rec.Code)
+	}
+}
+
+// TestReadinessReason exercises the readiness decision across its branches
+// without a database, including the staleness boundary.
+func TestReadinessReason(t *testing.T) {
+	now := time.Now()
+	secs := func(n int64) *int64 { return &n }
+
+	cases := []struct {
+		name     string
+		st       store.IndexerStatus
+		maxStale time.Duration
+		want     string
+	}{
+		{"never synced", store.IndexerStatus{UpdatedAt: nil}, 120 * time.Second, "indexer has not synced yet"},
+		{"fresh", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(5)}, 120 * time.Second, ""},
+		{"at the boundary is still ready", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(120)}, 120 * time.Second, ""},
+		{"past the boundary is stale", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(121)}, 120 * time.Second, "indexer stale"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := readinessReason(c.st, c.maxStale); got != c.want {
+				t.Errorf("readinessReason = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestReadyzNilStore confirms the readiness probe reports not-ready without a
+// store, and without touching a database.
+func TestReadyzNilStore(t *testing.T) {
+	srv := New(nil)
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body["status"] != "not ready" {
+		t.Errorf("status = %v, want \"not ready\"", body["status"])
+	}
+}
+
+// TestReadyzReflectsIndexerProgress checks the probe reports not-ready before
+// the indexer has recorded any progress, then ready once it has advanced
+// recently — the distinction a platform health check needs.
+func TestReadyzReflectsIndexerProgress(t *testing.T) {
+	srv := newTestServer(t)
+	mux := srv.Routes()
+
+	// The seed applies events (setting the cursor) but records no poll progress,
+	// so updated_at is still null: the service is alive but not yet ready.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("pre-sync status = %d, want 503 (body %s)", rec.Code, rec.Body.String())
+	}
+	var pre map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &pre); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if pre["reason"] != "indexer has not synced yet" {
+		t.Errorf("reason = %v, want \"indexer has not synced yet\"", pre["reason"])
+	}
+
+	// A recorded poll stamps updated_at = now(), so the probe flips to ready.
+	if err := srv.store.RecordProgress(context.Background(), 105, 105); err != nil {
+		t.Fatalf("record progress: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("post-sync status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var post map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &post); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if post["status"] != "ready" {
+		t.Errorf("status = %v, want \"ready\"", post["status"])
 	}
 }
 

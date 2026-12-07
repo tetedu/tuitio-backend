@@ -33,11 +33,21 @@ func openAPIPaths() map[string]any {
 		},
 		"/healthz": map[string]any{
 			"get": map[string]any{
-				"summary":     "Liveness/readiness probe",
+				"summary":     "Liveness probe (process up, database reachable)",
 				"operationId": "getHealthz",
 				"responses": map[string]any{
 					"200": responseRef("Status"),
 					"503": errorResponse(),
+				},
+			},
+		},
+		"/readyz": map[string]any{
+			"get": map[string]any{
+				"summary":     "Readiness probe (database reachable and indexer fresh)",
+				"operationId": "getReadyz",
+				"responses": map[string]any{
+					"200": responseRef("Readiness"),
+					"503": responseRef("Readiness"),
 				},
 			},
 		},
@@ -175,6 +185,15 @@ func openAPISchemas() map[string]any {
 		"Status": map[string]any{
 			"type":       "object",
 			"properties": map[string]any{"status": str()},
+		},
+		"Readiness": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"status":        str(),
+				"reason":        str(),
+				"lag_ledgers":   integer(),
+				"stale_seconds": nullable("integer", ""),
+			},
 		},
 		"ServiceDescriptor": map[string]any{
 			"type": "object",

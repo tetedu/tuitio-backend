@@ -20,6 +20,7 @@ type Config struct {
 	Host                     string
 	AllowedOrigins           []string
 	CacheMaxAge              int
+	ReadinessMaxStaleSeconds int // how stale the indexer may be and still report ready
 }
 
 // Load reads configuration and fails fast on anything missing or malformed.
@@ -76,6 +77,16 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("RECONCILE_INTERVAL must be a non-negative integer (seconds)")
 	}
 	c.ReconcileIntervalSeconds = recInt
+
+	// The readiness probe reports not-ready once the indexer has not advanced
+	// for this long. The default leaves generous headroom over the 10s poll so
+	// a single slow RPC round-trip does not flap readiness, while still catching
+	// a genuinely wedged or dead indexer loop.
+	readyStale, err := strconv.Atoi(getenv("READINESS_MAX_STALE_SECONDS", "120"))
+	if err != nil || readyStale < 1 {
+		return c, fmt.Errorf("READINESS_MAX_STALE_SECONDS must be a positive integer (seconds)")
+	}
+	c.ReadinessMaxStaleSeconds = readyStale
 
 	return c, nil
 }

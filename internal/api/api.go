@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/tetedu/tuitio-backend/internal/activity"
@@ -15,13 +16,28 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/store"
 )
 
+// defaultReadyMaxStale is how long the indexer may go without advancing before
+// the readiness probe reports not-ready. It is deliberately well above the
+// default 10s poll so one slow RPC round-trip cannot flap readiness.
+const defaultReadyMaxStale = 120 * time.Second
+
 type Server struct {
-	store  *store.Store
-	broker *activity.Broker
+	store         *store.Store
+	broker        *activity.Broker
+	readyMaxStale time.Duration
 }
 
 func New(st *store.Store) *Server {
-	return &Server{store: st}
+	return &Server{store: st, readyMaxStale: defaultReadyMaxStale}
+}
+
+// WithReadinessMaxStale sets how stale the indexer may be and still report
+// ready at GET /readyz. A non-positive value keeps the default.
+func (s *Server) WithReadinessMaxStale(d time.Duration) *Server {
+	if d > 0 {
+		s.readyMaxStale = d
+	}
+	return s
 }
 
 // SetActivityBroker attaches the live-activity broker that powers the SSE
@@ -44,6 +60,7 @@ func (s *Server) routes() []route {
 	return []route{
 		{"GET", "/{$}", s.index},
 		{"GET", "/healthz", s.health},
+		{"GET", "/readyz", s.ready},
 		{"GET", "/api/institutions", s.institutions},
 		{"GET", "/api/institutions/{address}", s.institution},
 		{"GET", "/api/institutions/{address}/stats", s.institutionStats},
@@ -88,6 +105,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		"network":     "testnet",
 		"endpoints": []string{
 			"GET /healthz",
+			"GET /readyz",
 			"GET /api/institutions",
 			"GET /api/institutions/{address}",
 			"GET /api/institutions/{address}/stats",
@@ -116,6 +134,48 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// ready is a readiness probe, distinct from the /healthz liveness probe. The
+// process can be alive and the database reachable while the read model it
+// serves is stale — the indexer loop wedged, or the service only just started
+// and has not synced once. A platform health check pointed at /readyz will
+// then hold traffic off, or mark the instance unhealthy, instead of serving
+// confidently stale data. It reports ready only when the database is reachable
+// and the indexer has advanced within readyMaxStale.
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not ready", "reason": "store not ready"})
+		return
+	}
+	st, err := s.store.IndexerStatus(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not ready", "reason": "database unavailable"})
+		return
+	}
+	body := map[string]any{"lag_ledgers": st.LagLedgers, "stale_seconds": st.StaleSeconds}
+	if reason := readinessReason(st, s.readyMaxStale); reason != "" {
+		body["status"] = "not ready"
+		body["reason"] = reason
+		writeJSON(w, http.StatusServiceUnavailable, body)
+		return
+	}
+	body["status"] = "ready"
+	writeJSON(w, http.StatusOK, body)
+}
+
+// readinessReason reports why the read model is not ready to serve fresh data,
+// or "" when it is. The indexer must have synced at least once (so the data is
+// not an empty just-booted state) and advanced within maxStale (so a wedged or
+// dead indexer loop is caught instead of serving confidently stale data).
+func readinessReason(st store.IndexerStatus, maxStale time.Duration) string {
+	if st.UpdatedAt == nil {
+		return "indexer has not synced yet"
+	}
+	if st.StaleSeconds != nil && *st.StaleSeconds > int64(maxStale.Seconds()) {
+		return "indexer stale"
+	}
+	return ""
 }
 
 func (s *Server) institutions(w http.ResponseWriter, r *http.Request) {
