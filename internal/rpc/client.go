@@ -134,7 +134,7 @@ func (c *Client) call(ctx context.Context, method string, params rpcParams, out 
 	if err != nil {
 		return fmt.Errorf("post %s: %w", method, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	var parsed rpcResponse
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
