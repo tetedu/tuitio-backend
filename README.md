@@ -141,7 +141,10 @@ tip; set below the first tracked event to backfill), `POLL_SECONDS`, `PORT`,
 also carry an `ETag` so conditional requests get `304`; `/healthz` and
 `/api/indexer` are always `no-store`), `READINESS_MAX_STALE_SECONDS` (how long
 the indexer may go without advancing before `/readyz` reports not-ready,
-default 120).
+default 120), `DB_CONNECT_MAX_WAIT_SECONDS` (how long to retry the initial
+database connection on boot before exiting, so a database that is still waking
+or was just recreated does not crash-loop the service; default 60, 0 to fail
+fast).
 
 ## Deployment
 

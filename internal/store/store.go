@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -34,6 +35,55 @@ func Connect(ctx context.Context, databaseURL string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// ConnectWithRetry is Connect with bounded retry, for a long-lived service
+// whose database may not be reachable the instant it boots. A platform that
+// provisions the database and the service together — Render, for one — often
+// starts the service before the database resolves in DNS or accepts
+// connections; a just-recreated free database behaves the same. Without retry
+// the process exits and crash-loops through those first seconds instead of
+// riding them out. It retries with capped exponential backoff until Connect
+// succeeds, maxWait elapses, or ctx is cancelled; maxWait <= 0 tries exactly
+// once (the fail-fast behaviour of plain Connect).
+func ConnectWithRetry(ctx context.Context, databaseURL string, maxWait time.Duration) (*Store, error) {
+	var st *Store
+	err := retryUntil(ctx, maxWait, 500*time.Millisecond, 5*time.Second, func() error {
+		var err error
+		st, err = Connect(ctx, databaseURL)
+		return err
+	})
+	return st, err
+}
+
+// retryUntil runs fn, retrying while it returns an error, with exponential
+// backoff capped at maxBackoff, until fn succeeds, maxWait elapses, or ctx is
+// cancelled. fn always runs at least once. On failure it returns fn's last
+// error, not a context error, so the caller logs why the database was
+// unreachable rather than a bare "context cancelled".
+func retryUntil(ctx context.Context, maxWait, initialBackoff, maxBackoff time.Duration, fn func() error) error {
+	deadline := time.Now().Add(maxWait)
+	backoff := initialBackoff
+	for attempt := 1; ; attempt++ {
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return err
+		}
+		slog.Default().Warn("database not ready, retrying", "attempt", attempt, "retry_in", backoff.String(), "error", err)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+		if backoff *= 2; backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
 }
 
 func (s *Store) Close() { s.pool.Close() }

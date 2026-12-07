@@ -21,6 +21,7 @@ type Config struct {
 	AllowedOrigins           []string
 	CacheMaxAge              int
 	ReadinessMaxStaleSeconds int // how stale the indexer may be and still report ready
+	DBConnectMaxWaitSeconds  int // how long to retry the initial DB connection on boot
 }
 
 // Load reads configuration and fails fast on anything missing or malformed.
@@ -87,6 +88,16 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("READINESS_MAX_STALE_SECONDS must be a positive integer (seconds)")
 	}
 	c.ReadinessMaxStaleSeconds = readyStale
+
+	// How long to keep retrying the initial database connection on boot before
+	// giving up. A host that provisions the database alongside the service can
+	// start the service first, so a brief retry rides out the gap instead of
+	// crash-looping. 0 fails fast on the first attempt.
+	dbWait, err := strconv.Atoi(getenv("DB_CONNECT_MAX_WAIT_SECONDS", "60"))
+	if err != nil || dbWait < 0 {
+		return c, fmt.Errorf("DB_CONNECT_MAX_WAIT_SECONDS must be a non-negative integer (seconds)")
+	}
+	c.DBConnectMaxWaitSeconds = dbWait
 
 	return c, nil
 }
