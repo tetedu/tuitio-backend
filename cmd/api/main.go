@@ -35,7 +35,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	st, err := store.Connect(ctx, cfg.DatabaseURL)
+	st, err := store.ConnectWithRetry(ctx, cfg.DatabaseURL,
+		time.Duration(cfg.DBConnectMaxWaitSeconds)*time.Second)
 	if err != nil {
 		slog.Default().Error("store connect failed", "error", err)
 		os.Exit(1)
