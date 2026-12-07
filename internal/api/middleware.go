@@ -19,6 +19,18 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
+// Flush forwards to the underlying writer so streaming handlers keep working
+// through the logging middleware. Wrapping a ResponseWriter hides the optional
+// interfaces it implements, so without this a handler that type-asserts
+// w.(http.Flusher) would reach this recorder, which embeds the interface but
+// does not satisfy Flusher, and its stream would silently never flush.
+// statusRecorder does not buffer, so there is nothing to reconcile first.
+func (s *statusRecorder) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 // RequestIDMiddleware assigns (or forwards) a request id, stores it in the
 // request context, and echoes it back as the X-Request-Id header so clients can
 // correlate their request with server-side logs.
