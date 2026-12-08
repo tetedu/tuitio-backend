@@ -92,6 +92,20 @@ func openAPIPaths() map[string]any {
 				"responses": map[string]any{"200": responseRef("Grants")},
 			},
 		},
+		"/api/grants/due": map[string]any{
+			"get": map[string]any{
+				"summary":     "Settlement queue: terms releasable now",
+				"operationId": "listDueTerms",
+				"parameters": []map[string]any{
+					queryParam("as_of", "Unix timestamp to evaluate against (default: now)"),
+					queryParam("limit", "Maximum number of entries to return (default 50)"),
+				},
+				"responses": map[string]any{
+					"200": responseRef("DueTerms"),
+					"400": errorResponse(),
+				},
+			},
+		},
 		"/api/grants/{id}": map[string]any{
 			"get": map[string]any{
 				"summary":     "Get a single grant by id",
@@ -246,6 +260,24 @@ func openAPISchemas() map[string]any {
 			},
 		},
 		"Grants": arrayOf("Grant"),
+		"DueTerm": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"grant_id":      integer(),
+				"term_index":    integer(),
+				"release_after": integer(),
+				"institution":   str(),
+				"term_amount":   integer(),
+				"token":         str(),
+			},
+		},
+		"DueTerms": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": arrayOf("DueTerm"),
+				"as_of": integer(),
+			},
+		},
 		"Term": map[string]any{
 			"type": "object",
 			"properties": map[string]any{

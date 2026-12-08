@@ -474,6 +474,18 @@ type Term struct {
 	ReleaseAfter int64  `json:"release_after"`
 }
 
+// DueTerm is one entry in the settlement queue: a grant whose current term is
+// releasable now. It carries just enough for a keeper to build a sweep call
+// (grant_id, the institution to pay) and for a dashboard to show what is ready.
+type DueTerm struct {
+	GrantID      int64  `json:"grant_id"`
+	TermIndex    int    `json:"term_index"`
+	ReleaseAfter int64  `json:"release_after"`
+	Institution  string `json:"institution"`
+	TermAmount   int64  `json:"term_amount"`
+	Token        string `json:"token"`
+}
+
 type Activity struct {
 	Ledger   int64           `json:"ledger"`
 	TxHash   string          `json:"tx_hash"`
@@ -609,6 +621,43 @@ func (s *Store) Terms(ctx context.Context, grantID int64) ([]Term, error) {
 		}
 	}
 	return out, nil
+}
+
+// DueTerms returns the settlement queue as of the unix timestamp `now`: each
+// active grant's current term that is attested, past its dispute window, and
+// whose institution is still verified. A suspended institution is excluded
+// because the escrow contract's payout traps for one, so its term is not in
+// fact settleable — this mirrors the contract's settleable view against the
+// indexed read model, letting a keeper see the queue without an RPC round-trip
+// and the dashboard show how many terms are ready. Soonest-due first.
+func (s *Store) DueTerms(ctx context.Context, now int64, limit int) ([]DueTerm, error) {
+	if limit < 1 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT g.grant_id, g.next_term, t.release_after, g.institution, g.term_amount, g.token
+		FROM grants g
+		JOIN terms t ON t.grant_id = g.grant_id AND t.term_index = g.next_term
+		JOIN institutions i ON i.address = g.institution
+		WHERE g.status = 'active'
+		  AND t.status = 'attested'
+		  AND t.release_after <= $1
+		  AND i.status = 'verified'
+		ORDER BY t.release_after ASC, g.grant_id ASC
+		LIMIT $2`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]DueTerm, 0)
+	for rows.Next() {
+		var d DueTerm
+		if err := rows.Scan(&d.GrantID, &d.TermIndex, &d.ReleaseAfter, &d.Institution, &d.TermAmount, &d.Token); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
