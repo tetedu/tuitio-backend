@@ -176,6 +176,81 @@ func TestGrantFilters(t *testing.T) {
 	}
 }
 
+func TestDueTerms(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	events := []Applied{
+		// One verified school and one suspended school.
+		{Event: "institution_registered", Ledger: 1, TxHash: "i1", Contract: "registry", Decoded: UpsertInstitution{
+			Address: "GOOD", Payout: "GOOD", Name: "Good College", Country: "RW", Status: "verified", RegisteredAt: 10,
+		}},
+		{Event: "institution_registered", Ledger: 2, TxHash: "i2", Contract: "registry", Decoded: UpsertInstitution{
+			Address: "BAD", Payout: "BAD", Name: "Bad College", Country: "NG", Status: "suspended", RegisteredAt: 20,
+		}},
+		// grant 0: current term attested, window closes at 1000 -> due once now>=1000.
+		{Event: "grant_created", Ledger: 3, TxHash: "g0", Contract: "escrow", Decoded: UpsertGrant{
+			GrantID: 0, Sponsor: "GSP", Beneficiary: "GST", Institution: "GOOD", Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 3, CreatedAt: 100,
+		}},
+		{Event: "term_attested", Ledger: 4, TxHash: "t0", Contract: "escrow", Decoded: UpsertTerm{
+			GrantID: 0, TermIndex: 0, Status: "attested", AttestedAt: 200, ReleaseAfter: 1000,
+		}},
+		// grant 1: attested but still inside its window (closes at 5000).
+		{Event: "grant_created", Ledger: 5, TxHash: "g1", Contract: "escrow", Decoded: UpsertGrant{
+			GrantID: 1, Sponsor: "GSP", Beneficiary: "GST", Institution: "GOOD", Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 2, CreatedAt: 110,
+		}},
+		{Event: "term_attested", Ledger: 6, TxHash: "t1", Contract: "escrow", Decoded: UpsertTerm{
+			GrantID: 1, TermIndex: 0, Status: "attested", AttestedAt: 210, ReleaseAfter: 5000,
+		}},
+		// grant 2: past its window but the institution is suspended -> not settleable.
+		{Event: "grant_created", Ledger: 7, TxHash: "g2", Contract: "escrow", Decoded: UpsertGrant{
+			GrantID: 2, Sponsor: "GSP", Beneficiary: "GST", Institution: "BAD", Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 2, CreatedAt: 120,
+		}},
+		{Event: "term_attested", Ledger: 8, TxHash: "t2", Contract: "escrow", Decoded: UpsertTerm{
+			GrantID: 2, TermIndex: 0, Status: "attested", AttestedAt: 220, ReleaseAfter: 1000,
+		}},
+		// grant 3: current term never attested (still pending) -> not in the queue.
+		{Event: "grant_created", Ledger: 9, TxHash: "g3", Contract: "escrow", Decoded: UpsertGrant{
+			GrantID: 3, Sponsor: "GSP", Beneficiary: "GST", Institution: "GOOD", Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 2, CreatedAt: 130,
+		}},
+	}
+	if err := st.Apply(ctx, events, 9); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	// Before any window closes, the queue is empty.
+	if due, err := st.DueTerms(ctx, 999, 50); err != nil || len(due) != 0 {
+		t.Fatalf("as_of=999: len=%d err=%v, want 0", len(due), err)
+	}
+
+	// At 2000 only grant 0 is due: grant 1 is still inside its window, grant 2's
+	// school is suspended, grant 3's current term is unattested.
+	due, err := st.DueTerms(ctx, 2000, 50)
+	if err != nil {
+		t.Fatalf("as_of=2000: %v", err)
+	}
+	if len(due) != 1 {
+		t.Fatalf("as_of=2000: len=%d, want 1 (%+v)", len(due), due)
+	}
+	if due[0].GrantID != 0 || due[0].TermIndex != 0 || due[0].ReleaseAfter != 1000 {
+		t.Errorf("as_of=2000: got %+v", due[0])
+	}
+	if due[0].Institution != "GOOD" || due[0].TermAmount != 500000000 || due[0].Token != "CTOKEN" {
+		t.Errorf("as_of=2000: payout fields wrong: %+v", due[0])
+	}
+
+	// At 6000 both verified grants are due, soonest-due first.
+	due, err = st.DueTerms(ctx, 6000, 50)
+	if err != nil {
+		t.Fatalf("as_of=6000: %v", err)
+	}
+	if len(due) != 2 {
+		t.Fatalf("as_of=6000: len=%d, want 2 (%+v)", len(due), due)
+	}
+	if due[0].GrantID != 0 || due[1].GrantID != 1 {
+		t.Errorf("as_of=6000: order = [%d, %d], want [0, 1]", due[0].GrantID, due[1].GrantID)
+	}
+}
+
 func TestIndexerStatusReportsProgressAndGaps(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()

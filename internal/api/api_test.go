@@ -25,7 +25,7 @@ func TestRoutesAreWired(t *testing.T) {
 	paths := []string{
 		"/healthz", "/readyz", "/api/institutions", "/api/institutions/GTEST",
 		"/api/institutions/GTEST/stats",
-		"/api/grants", "/api/grants/0", "/api/grants/0/terms",
+		"/api/grants", "/api/grants/due", "/api/grants/0", "/api/grants/0/terms",
 		"/api/activity", "/api/activity/stream", "/api/stats",
 	}
 	for _, p := range paths {
@@ -122,6 +122,84 @@ func TestInstitutionStatsHandler(t *testing.T) {
 	// grant 1 term 0 is disputed; grant 0 term 0 is released -> 1 of 2 terms disputed.
 	if st.DisputeRate != 0.5 {
 		t.Errorf("dispute_rate = %v, want 0.5", st.DisputeRate)
+	}
+}
+
+// TestDueTermsHandler verifies the settlement-queue endpoint returns the
+// {items, as_of} envelope, honours ?as_of= as the time basis, and rejects a
+// malformed timestamp. It boots its own store so it can seed a due grant
+// without perturbing the counts the shared fixture's tests assert.
+func TestDueTermsHandler(t *testing.T) {
+	dir := t.TempDir()
+	cfg := embeddedpostgres.DefaultConfig().
+		RuntimePath(dir).DataPath(dir + "/data").
+		Username("tuitio").Password("tuitio").Database("tuitio").
+		Port(9882).Logger(io.Discard)
+	pg := embeddedpostgres.NewDatabase(cfg)
+	if err := pg.Start(); err != nil {
+		t.Fatalf("start embedded postgres: %v", err)
+	}
+	t.Cleanup(func() { _ = pg.Stop() })
+
+	st, err := store.Connect(context.Background(), "postgres://tuitio:tuitio@localhost:9882/tuitio?sslmode=disable")
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	events := []store.Applied{
+		{Event: "institution_registered", Ledger: 1, TxHash: "i1", Contract: "registry", Decoded: store.UpsertInstitution{
+			Address: "GSCHOOL", Payout: "GSCHOOL", Name: "Kigali Technical College", Country: "RW", Status: "verified", RegisteredAt: 10,
+		}},
+		{Event: "grant_created", Ledger: 2, TxHash: "g0", Contract: "escrow", Decoded: store.UpsertGrant{
+			GrantID: 0, Sponsor: "GSP", Beneficiary: "GST", Institution: "GSCHOOL", Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 3, CreatedAt: 100,
+		}},
+		{Event: "term_attested", Ledger: 3, TxHash: "t0", Contract: "escrow", Decoded: store.UpsertTerm{
+			GrantID: 0, TermIndex: 0, Status: "attested", AttestedAt: 200, ReleaseAfter: 1000,
+		}},
+	}
+	if err := st.Apply(context.Background(), events, 3); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	mux := New(st).Routes()
+
+	// as_of well past the window: the one attested grant is due, and as_of echoes back.
+	req := httptest.NewRequest(http.MethodGet, "/api/grants/due?as_of=5000", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Items []store.DueTerm `json:"items"`
+		AsOf  int64           `json:"as_of"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.AsOf != 5000 {
+		t.Errorf("as_of = %d, want 5000", body.AsOf)
+	}
+	if len(body.Items) != 1 || body.Items[0].GrantID != 0 || body.Items[0].ReleaseAfter != 1000 {
+		t.Fatalf("items = %+v, want one due grant 0", body.Items)
+	}
+
+	// as_of before the window closes: the queue is empty but still well-formed.
+	req = httptest.NewRequest(http.MethodGet, "/api/grants/due?as_of=999", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	body.Items = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(body.Items) != 0 {
+		t.Errorf("as_of=999: items = %+v, want empty", body.Items)
+	}
+
+	// A non-numeric as_of is a client error.
+	req = httptest.NewRequest(http.MethodGet, "/api/grants/due?as_of=soon", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("bad as_of: status = %d, want 400", rec.Code)
 	}
 }
 

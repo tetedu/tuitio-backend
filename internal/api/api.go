@@ -65,6 +65,7 @@ func (s *Server) routes() []route {
 		{"GET", "/api/institutions/{address}", s.institution},
 		{"GET", "/api/institutions/{address}/stats", s.institutionStats},
 		{"GET", "/api/grants", s.grants},
+		{"GET", "/api/grants/due", s.dueTerms},
 		{"GET", "/api/grants/{id}", s.grant},
 		{"GET", "/api/grants/{id}/terms", s.terms},
 		{"GET", "/api/activity", s.activity},
@@ -110,6 +111,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/institutions/{address}",
 			"GET /api/institutions/{address}/stats",
 			"GET /api/grants?sponsor=&institution=&status=&limit=&cursor=",
+			"GET /api/grants/due?as_of=&limit=",
 			"GET /api/grants/{id}",
 			"GET /api/grants/{id}/terms",
 			"GET /api/activity?limit=&cursor=",
@@ -243,6 +245,34 @@ func (s *Server) grants(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
+}
+
+// dueTerms serves the settlement queue: the terms releasable as of now (or a
+// caller-supplied ?as_of= unix timestamp, which lets an operator preview what
+// will be due later). The response echoes the as_of it evaluated so a client
+// knows the time basis of the list. This reads the indexed model only; the
+// authoritative check still happens on-chain when sweep runs.
+func (s *Server) dueTerms(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().Unix()
+	if raw := r.URL.Query().Get("as_of"); raw != "" {
+		ts, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || ts < 0 {
+			writeError(w, http.StatusBadRequest, "as_of must be a non-negative unix timestamp")
+			return
+		}
+		now = ts
+	}
+	limit, err := store.ParsePageLimit(r.URL.Query().Get("limit"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "limit must be an integer between 1 and 200")
+		return
+	}
+	items, err := s.store.DueTerms(r.Context(), now, limit)
+	if err != nil {
+		writeInternal(w, r, "due terms", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "as_of": now})
 }
 
 func (s *Server) grant(w http.ResponseWriter, r *http.Request) {
