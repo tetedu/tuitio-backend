@@ -114,7 +114,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/grants/due?as_of=&limit=",
 			"GET /api/grants/{id}",
 			"GET /api/grants/{id}/terms",
-			"GET /api/activity?limit=&cursor=",
+			"GET /api/activity?contract=&event=&from_ledger=&to_ledger=&limit=&cursor=",
 			"GET /api/activity/stream",
 			"GET /api/stats",
 			"GET /api/indexer",
@@ -320,12 +320,44 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	items, next, err := s.store.ActivityPage(r.Context(), cursor, limit)
+	filter, ok := activityFilter(w, r)
+	if !ok {
+		return
+	}
+	items, next, err := s.store.ActivityPage(r.Context(), filter, cursor, limit)
 	if err != nil {
 		writeInternal(w, r, "list activity", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
+}
+
+// activityFilter reads the audit feed's optional filters. A malformed or
+// inverted ledger range is a client error and is rejected before the store is
+// touched, rather than silently returning an empty page.
+func activityFilter(w http.ResponseWriter, r *http.Request) (store.ActivityFilter, bool) {
+	q := r.URL.Query()
+	f := store.ActivityFilter{Contract: q.Get("contract"), Event: q.Get("event")}
+	for _, bound := range []struct {
+		name string
+		dst  **int64
+	}{{"from_ledger", &f.FromLedger}, {"to_ledger", &f.ToLedger}} {
+		raw := q.Get(bound.name)
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, bound.name+" must be a non-negative integer")
+			return store.ActivityFilter{}, false
+		}
+		*bound.dst = &n
+	}
+	if f.FromLedger != nil && f.ToLedger != nil && *f.FromLedger > *f.ToLedger {
+		writeError(w, http.StatusBadRequest, "from_ledger must not be greater than to_ledger")
+		return store.ActivityFilter{}, false
+	}
+	return f, true
 }
 
 // activityStream streams indexed activity as Server-Sent Events. Each event

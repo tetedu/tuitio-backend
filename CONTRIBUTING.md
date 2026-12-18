@@ -10,10 +10,14 @@ a share of the wave's reward pool.
 Stack: Go 1.25 / Postgres (pgx v5).
 
 ```bash
-go vet ./... && gofmt -l . && go test ./...
+make hooks    # once per clone: run gofmt, go vet and golangci-lint on commit
+make check    # gofmt, go vet, golangci-lint and the tests, as CI does
 ```
 
-All three checks must pass before a PR is reviewable.
+All of these checks must pass before a PR is reviewable. `make lint` needs
+[golangci-lint v2](https://golangci-lint.run/welcome/install/); the hook skips
+the lint step with a warning when it is not installed. Run `make help` for the
+other targets.
 
 ## Workflow
 

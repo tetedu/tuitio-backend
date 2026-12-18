@@ -53,3 +53,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t tuitio-backend .
+      - name: Build the compose stack
+        run: docker compose --profile devstack build
+      - name: Boot Postgres and the backend
+        run: docker compose up -d --wait --wait-timeout 120
+      - name: Query the API
+        run: curl -fsS localhost:8080/healthz && curl -fsS localhost:8080/api/stats
+      - name: Compose logs
+        if: failure()
+        run: docker compose logs

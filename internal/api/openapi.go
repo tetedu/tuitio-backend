@@ -134,8 +134,18 @@ func openAPIPaths() map[string]any {
 			"get": map[string]any{
 				"summary":     "Recent indexed activity",
 				"operationId": "listActivity",
-				"parameters":  []map[string]any{queryParam("limit", "Maximum number of events to return (default 50)")},
-				"responses":   map[string]any{"200": responseRef("ActivityList")},
+				"parameters": []map[string]any{
+					queryParam("contract", "Filter by emitting contract address (exact match)"),
+					queryParam("event", "Filter by event type (e.g. grant_created)"),
+					queryParam("from_ledger", "Only events at or after this ledger (inclusive)"),
+					queryParam("to_ledger", "Only events at or before this ledger (inclusive)"),
+					queryParam("limit", "Maximum number of events to return (default 50)"),
+					queryParam("cursor", "Opaque next_cursor from the previous page; repeat the same filters with it"),
+				},
+				"responses": map[string]any{
+					"200": responseRef("ActivityList"),
+					"400": errorResponse(),
+				},
 			},
 		},
 		"/api/activity/stream": map[string]any{
