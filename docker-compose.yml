@@ -1,0 +1,68 @@
+# Local development and demos; production deploys from render.yaml.
+#
+#   docker compose up --build                      Postgres + backend (:8080)
+#   docker compose --profile devstack up --build   the same, plus devstack (:8081)
+#
+# The devstack service is self-contained: it runs its own throwaway embedded
+# Postgres and does not share data with the postgres service.
+name: tuitio
+
+x-chain-env: &chain-env
+  SOROBAN_RPC_URL: ${SOROBAN_RPC_URL:-https://soroban-testnet.stellar.org}
+  REGISTRY_CONTRACT: ${REGISTRY_CONTRACT:-CCTZVSPMIYEA4X2Z6UP5IPIO2HBIZWHLV37OUDBV32YUCP64JNIPBCPO}
+  ESCROW_CONTRACT: ${ESCROW_CONTRACT:-CDPGTHO2O7LTURTJF7L7ZZZTZCXPNABAPGVRDMBYIJ737R6O3DOPWJ34}
+  START_LEDGER: ${START_LEDGER:-0}
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
+  LOG_FORMAT: ${LOG_FORMAT:-text}
+  PORT: "8080"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: tuitio
+      POSTGRES_PASSWORD: tuitio
+      POSTGRES_DB: tuitio
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U tuitio -d tuitio"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  backend:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *chain-env
+      DATABASE_URL: postgres://tuitio:tuitio@postgres:5432/tuitio?sslmode=disable
+      POLL_SECONDS: ${POLL_SECONDS:-10}
+      CACHE_MAX_AGE: ${CACHE_MAX_AGE:-5}
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  devstack:
+    profiles: [devstack]
+    build:
+      context: .
+      target: devstack
+    environment: *chain-env
+    ports:
+      - "127.0.0.1:${DEVSTACK_PORT:-8081}:8080"
+    volumes:
+      # Keeps the downloaded Postgres archive between runs.
+      - embedded-postgres-cache:/home/app/.embedded-postgres-go
+
+volumes:
+  postgres-data:
+  embedded-postgres-cache:
