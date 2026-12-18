@@ -1,0 +1,26 @@
+#!/bin/sh
+# Checks Go changes before they are committed. Install with `make hooks`;
+# bypass once with `git commit --no-verify`.
+set -eu
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR -- '*.go')
+[ -n "$staged" ] || exit 0
+
+# Check the staged content, which can differ from the working tree.
+unformatted=$(printf '%s\n' "$staged" | while IFS= read -r file; do
+	if [ -n "$(git show ":$file" | gofmt -l 2>&1)" ]; then
+		printf '  %s\n' "$file"
+	fi
+done)
+if [ -n "$unformatted" ]; then
+	printf 'pre-commit: not gofmt-clean (run `make fmt` and re-stage):\n%s\n' "$unformatted" >&2
+	exit 1
+fi
+
+go vet ./...
+
+if command -v golangci-lint >/dev/null 2>&1; then
+	golangci-lint run
+else
+	echo 'pre-commit: golangci-lint not installed, skipping lint (CI still runs it)' >&2
+fi

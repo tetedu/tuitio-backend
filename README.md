@@ -39,12 +39,15 @@ them into a Postgres read model the frontend can query.
 | `GET /api/grants/due?as_of=&limit=` | settlement queue: each active grant's current term that is attested, past its dispute window, and whose institution is still verified — mirrors the contract's `settleable` view from the read model. `as_of` (unix seconds, default now) lets you preview later; the response echoes it |
 | `GET /api/grants/{id}` | one grant with escrowed amount |
 | `GET /api/grants/{id}/terms` | every term, defaulting to `pending` like the contract |
-| `GET /api/activity?limit=&cursor=` | raw event audit feed, keyset-paginated on `(ledger, seen_at)` |
+| `GET /api/activity?contract=&event=&from_ledger=&to_ledger=&limit=&cursor=` | raw event audit feed, filterable by contract, event type and inclusive ledger range, keyset-paginated on `(ledger, seen_at)` |
 | `GET /api/activity/stream` | Server-Sent Events stream of live activity (text/event-stream) |
 | `GET /api/stats` | protocol counters |
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
 | `GET /openapi.json` | OpenAPI 3.1 description of every route above; a drift test keeps it in sync |
 | `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request-duration histogram) |
+
+Copy-paste `curl` for every route, including pagination, SSE and conditional
+requests, is in the [API cookbook](docs/api-cookbook.md).
 
 ### List pagination
 
@@ -97,8 +100,23 @@ Against a real database:
 
 ```bash
 cp .env.example .env     # fill DATABASE_URL and contract addresses
-go run ./cmd/api
+make run                 # loads .env, then go run ./cmd/api
 ```
+
+Or with Docker, no Go toolchain or database needed:
+
+```bash
+docker compose up --build                       # Postgres + backend on :8080
+docker compose --profile devstack up --build    # the same, plus devstack on :8081
+docker compose --profile devstack down -v       # stop and delete the local data
+```
+
+The compose file reads optional overrides such as `START_LEDGER`, `PORT`,
+`POSTGRES_PORT` and `DEVSTACK_PORT` from the environment or `.env`.
+`DATABASE_URL` is always the bundled Postgres.
+
+`make help` lists the common tasks (`run`, `test`, `lint`, `migrate`, …), and
+`make hooks` installs the pre-commit hook.
 
 Tests (unit + integration with an embedded Postgres):
 
