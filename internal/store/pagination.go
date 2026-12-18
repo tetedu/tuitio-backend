@@ -218,19 +218,50 @@ func (s *Store) GrantsPage(ctx context.Context, sponsor, institution, status, cu
 
 // ----- ActivityPage ----------------------------------------------------------
 
-// ActivityPage returns up to limit audit events keyset-paginated on
-// (ledger, seen_at), newest first, replacing the older Activity helper so the
-// feed no longer returns the whole table in one response.
-func (s *Store) ActivityPage(ctx context.Context, cursor string, limit int) ([]Activity, string, error) {
+// ActivityFilter narrows the audit feed. The zero value matches every event;
+// set fields combine with AND. Ledger bounds are inclusive, and nil means
+// unbounded on that side.
+type ActivityFilter struct {
+	Contract   string
+	Event      string
+	FromLedger *int64
+	ToLedger   *int64
+}
+
+// ActivityPage returns up to limit audit events matching filter, keyset-paginated
+// on (ledger, seen_at), newest first, replacing the older Activity helper so the
+// feed no longer returns the whole table in one response. Callers must repeat the
+// same filter with each cursor: the cursor only encodes the page boundary.
+func (s *Store) ActivityPage(ctx context.Context, filter ActivityFilter, cursor string, limit int) ([]Activity, string, error) {
 	args := []any{}
+	conds := []string{}
+	where := func(expr string, arg any) {
+		args = append(args, arg)
+		conds = append(conds, expr+" $"+strconv.Itoa(len(args)))
+	}
+	if filter.Contract != "" {
+		where("contract =", filter.Contract)
+	}
+	if filter.Event != "" {
+		where("event =", filter.Event)
+	}
+	if filter.FromLedger != nil {
+		where("ledger >=", *filter.FromLedger)
+	}
+	if filter.ToLedger != nil {
+		where("ledger <=", *filter.ToLedger)
+	}
 	query := `SELECT ledger, tx_hash, contract, event, payload, seen_at FROM activity`
 	if cursor != "" {
 		ledger, seen, err := DecodeActivityCursor(cursor)
 		if err != nil {
 			return nil, "", err
 		}
-		query += ` WHERE (ledger, seen_at) < ($1, $2)`
 		args = append(args, ledger, seen)
+		conds = append(conds, fmt.Sprintf("(ledger, seen_at) < ($%d, $%d)", len(args)-1, len(args)))
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
 	}
 	query += ` ORDER BY ledger DESC, seen_at DESC LIMIT $` + strconv.Itoa(len(args)+1)
 	args = append(args, limit+1)
