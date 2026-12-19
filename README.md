@@ -31,6 +31,7 @@ them into a Postgres read model the frontend can query.
 |---|---|
 | `GET /` | service descriptor listing every endpoint |
 | `GET /healthz` | liveness — process up and database reachable |
+| `GET /healthz/rpc` | RPC-reachability — Soroban RPC endpoint reachable, checked independently of the database so an RPC outage is diagnosable on its own |
 | `GET /readyz` | readiness — database reachable *and* the indexer has synced recently (`503` with a `reason` otherwise) |
 | `GET /api/institutions?limit=&cursor=` | registered institutions, keyset-paginated on `(registered_at, address)` |
 | `GET /api/institutions/{address}` | one institution |
@@ -145,7 +146,14 @@ the indexer may go without advancing before `/readyz` reports not-ready,
 default 120), `DB_CONNECT_MAX_WAIT_SECONDS` (how long to retry the initial
 database connection on boot before exiting, so a database that is still waking
 or was just recreated does not crash-loop the service; default 60, 0 to fail
-fast).
+fast), `RECONCILE_INTERVAL` (seconds between automatic full reconciliation
+passes, independent of gap detection, so drift self-heals on a schedule
+instead of only after a skipped-history gap; default 0 disables the periodic
+pass — gap-triggered reconciliation still runs), `ACCESS_LOG_SAMPLE_RATE`
+(fraction in `(0, 1]` of successful (status < 400) requests the per-request
+access log records, to cut log volume on the free tier under polling load;
+error responses are always logged in full regardless; default 1 logs every
+request).
 
 ## Deployment
 
