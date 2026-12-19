@@ -40,6 +40,12 @@ var (
 		Help:    "API request latency in seconds, labelled by method and status code.",
 		Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1},
 	}, []string{"method", "code"})
+
+	// IndexerDecodeErrorsTotal counts events that could not be decoded.
+	IndexerDecodeErrorsTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "tuitio_indexer_decode_errors_total",
+		Help: "Total number of contract events the indexer could not decode.",
+	})
 )
 
 func init() {
@@ -49,6 +55,7 @@ func init() {
 		httpInFlight,
 		httpRequestsTotal,
 		httpRequestDuration,
+		IndexerDecodeErrorsTotal,
 	)
 }
 

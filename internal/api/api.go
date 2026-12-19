@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,6 +26,14 @@ type Server struct {
 	store         *store.Store
 	broker        *activity.Broker
 	readyMaxStale time.Duration
+	admin         *adminReconcile
+	logSampleRate float64 // 0.0–1.0; 0 means unset (defaults to 1.0)
+	rpcClient     rpcPinger
+}
+
+// rpcPinger is the subset of rpc.Client used for the RPC reachability probe.
+type rpcPinger interface {
+	LatestLedger(ctx context.Context) (uint32, error)
 }
 
 func New(st *store.Store) *Server {
@@ -44,6 +53,23 @@ func (s *Server) WithReadinessMaxStale(d time.Duration) *Server {
 // stream at GET /api/activity/stream. Without it the endpoint reports 503.
 func (s *Server) SetActivityBroker(b *activity.Broker) *Server {
 	s.broker = b
+	return s
+}
+
+// WithLogSampleRate sets the fraction of non-error requests that the access
+// log emits (0.0 = none, 1.0 = all). Errors are always logged. Values outside
+// [0, 1] are ignored and the previous rate is kept.
+func (s *Server) WithLogSampleRate(rate float64) *Server {
+	if rate >= 0 && rate <= 1 {
+		s.logSampleRate = rate
+	}
+	return s
+}
+
+// WithRPCClient attaches the Soroban RPC client used by GET /rpchealthz.
+// Without it the endpoint returns 503.
+func (s *Server) WithRPCClient(c rpcPinger) *Server {
+	s.rpcClient = c
 	return s
 }
 
@@ -73,6 +99,8 @@ func (s *Server) routes() []route {
 		{"GET", "/api/stats", s.stats},
 		{"GET", "/api/indexer", s.indexer},
 		{"GET", "/openapi.json", s.openapi},
+		{"GET", "/rpchealthz", s.rpcHealth},
+		{"POST", "/admin/reconcile/grants/{id}", s.reconcileGrant},
 	}
 }
 
@@ -90,10 +118,13 @@ func (s *Server) routesMux() *http.ServeMux {
 	return mux
 }
 
-// Routes returns the instrumented API route table. Every request is timed and
-// the Prometheus scrape endpoint at /metrics is served alongside the API.
+// Routes returns the instrumented API route table. Every request is timed,
+// traced, and the Prometheus scrape endpoint at /metrics is served alongside.
 func (s *Server) Routes() http.Handler {
-	return metrics.MetricsMiddleware(s.routesMux())
+	var h http.Handler = s.routesMux()
+	h = metrics.MetricsMiddleware(h)
+	h = s.TracingMiddleware(h)
+	return h
 }
 
 // index describes the service at the root path. This API is headless, so
@@ -403,6 +434,22 @@ func (s *Server) indexer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// rpcHealth probes the Soroban RPC node and reports its current chain tip. It
+// is distinct from /healthz (which checks the database) so an operator can
+// tell whether a service-unavailable is on the database or the RPC side.
+func (s *Server) rpcHealth(w http.ResponseWriter, r *http.Request) {
+	if s.rpcClient == nil {
+		writeError(w, http.StatusServiceUnavailable, "rpc client not configured")
+		return
+	}
+	ledger, err := s.rpcClient.LatestLedger(r.Context())
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "rpc unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "latest_ledger": ledger})
 }
 
 // ----- helpers ---------------------------------------------------------------

@@ -169,6 +169,24 @@ func openAPIPaths() map[string]any {
 				"responses":   map[string]any{"200": responseRef("IndexerStatus")},
 			},
 		},
+		"/admin/reconcile/grants/{id}": map[string]any{
+			"post": map[string]any{
+				"summary":     "Reconcile a single grant against contract state",
+				"operationId": "adminReconcileGrant",
+				"security":    []any{map[string]any{"bearerAuth": []any{}}},
+				"parameters": []any{
+					map[string]any{
+						"name": "id", "in": "path", "required": true,
+						"schema": map[string]any{"type": "integer"},
+					},
+				},
+				"responses": map[string]any{
+					"200": responseRef("ReconcileReport"),
+					"401": map[string]any{"description": "Unauthorized"},
+					"503": map[string]any{"description": "Admin reconcile not configured"},
+				},
+			},
+		},
 		"/openapi.json": map[string]any{
 			"get": map[string]any{
 				"summary":     "This OpenAPI 3.1 document",
@@ -326,6 +344,21 @@ func openAPISchemas() map[string]any {
 				"last_gap_at":            nullable("string", "date-time"),
 				"last_reconcile_at":      nullable("string", "date-time"),
 				"last_reconcile_repairs": nullable("integer", ""),
+			},
+		},
+		"ReconcileReport": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"grants_checked":        integer(),
+				"grants_repaired":       integer(),
+				"terms_checked":         integer(),
+				"terms_repaired":        integer(),
+				"institutions_checked":  integer(),
+				"institutions_repaired": integer(),
+				"drift": map[string]any{
+					"type":  "array",
+					"items": map[string]any{"type": "string"},
+				},
 			},
 		},
 	}

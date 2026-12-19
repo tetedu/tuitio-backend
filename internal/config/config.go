@@ -20,8 +20,15 @@ type Config struct {
 	Host                     string
 	AllowedOrigins           []string
 	CacheMaxAge              int
-	ReadinessMaxStaleSeconds int // how stale the indexer may be and still report ready
-	DBConnectMaxWaitSeconds  int // how long to retry the initial DB connection on boot
+	ReadinessMaxStaleSeconds int     // how stale the indexer may be and still report ready
+	DBConnectMaxWaitSeconds  int     // how long to retry the initial DB connection on boot
+	BatchSize                int     // events per RPC call (BATCH_SIZE, default 100)
+	NetworkPassphrase        string  // expected Soroban network passphrase (NETWORK_PASSPHRASE)
+	AdminKey                 string  // bearer token for admin endpoints (ADMIN_KEY)
+	LogSampleRate            float64 // fraction of non-error requests to log (0.0–1.0, LOG_SAMPLE_RATE)
+	DBMaxConns               int32   // pgx pool max_conns (DB_MAX_CONNS, default 4)
+	DBMaxConnLifetimeSeconds int     // pgx pool max_conn_lifetime in seconds (DB_MAX_CONN_LIFETIME_SECONDS, default 3600)
+	LogLevel                 string  // initial log level: debug|info|warn|error (LOG_LEVEL, default info)
 }
 
 // Load reads configuration and fails fast on anything missing or malformed.
@@ -98,6 +105,21 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("DB_CONNECT_MAX_WAIT_SECONDS must be a non-negative integer (seconds)")
 	}
 	c.DBConnectMaxWaitSeconds = dbWait
+
+	batchSize, err := strconv.Atoi(getenv("BATCH_SIZE", "100"))
+	if err != nil || batchSize < 1 || batchSize > 10000 {
+		return c, fmt.Errorf("BATCH_SIZE must be an integer between 1 and 10000")
+	}
+	c.BatchSize = batchSize
+
+	c.NetworkPassphrase = os.Getenv("NETWORK_PASSPHRASE")
+	c.AdminKey = os.Getenv("ADMIN_KEY")
+
+	logRate, err := strconv.ParseFloat(getenv("LOG_SAMPLE_RATE", "1.0"), 64)
+	if err != nil || logRate < 0 || logRate > 1 {
+		return c, fmt.Errorf("LOG_SAMPLE_RATE must be a float between 0.0 and 1.0")
+	}
+	c.LogSampleRate = logRate
 
 	return c, nil
 }
