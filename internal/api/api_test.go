@@ -37,6 +37,45 @@ func TestRoutesAreWired(t *testing.T) {
 	}
 }
 
+// TestUnknownQueryParamRejected asserts a typo'd or unrecognized query
+// parameter fails loudly with 400 instead of being silently ignored.
+func TestUnknownQueryParamRejected(t *testing.T) {
+	srv := &Server{store: nil}
+	mux := srv.routesMux()
+
+	paths := []string{
+		"/api/institutions?limti=5",
+		"/api/institutions/GTEST?foo=bar",
+		"/api/institutions/GTEST/stats?foo=bar",
+		"/api/grants?institutons=GTEST",
+		"/api/grants/due?asof=5000",
+		"/api/grants/0?foo=bar",
+		"/api/grants/0/terms?foo=bar",
+		"/api/activity?foo=bar",
+		"/api/activity/stream?foo=bar",
+		"/api/stats?foo=bar",
+		"/api/indexer?foo=bar",
+	}
+	for _, p := range paths {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", p, rec.Code)
+		}
+	}
+}
+
+// TestKnownQueryParamsAccepted asserts the allowlist does not reject the
+// documented parameters for a filtered list endpoint.
+func TestKnownQueryParamsAccepted(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/api/grants?sponsor=S&institution=I&status=active&limit=10&cursor=c", nil)
+	rec := httptest.NewRecorder()
+	if !allowQueryParams(rec, req, "sponsor", "institution", "status", "limit", "cursor") {
+		t.Fatalf("documented query params rejected: %s", rec.Body.String())
+	}
+}
+
 // newTestServer boots a throwaway Postgres, seeds it with an institution and
 // a couple of grants/terms, and returns an API server backed by it.
 func newTestServer(t *testing.T) *Server {

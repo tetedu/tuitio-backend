@@ -90,6 +90,9 @@ func main() {
 			RoutesWithCORS(cfg.AllowedOrigins, cfg.CacheMaxAge),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	// Dropping SSE clients here (rather than waiting for the shutdown timeout
+	// to kill their connections) lets them see a clean stream end.
+	srv.RegisterOnShutdown(broker.Close)
 
 	go func() {
 		slog.Default().Info("api listening", "port", cfg.Port)
