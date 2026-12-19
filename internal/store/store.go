@@ -150,6 +150,20 @@ CREATE TABLE IF NOT EXISTS activity (
 );
 CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
 
+-- dead_letters holds events the indexer could not decode, so a contract or
+-- schema change that breaks decoding is visible and inspectable instead of
+-- silently dropped (the previous behaviour: log a warning and skip).
+CREATE TABLE IF NOT EXISTS dead_letters (
+    id        BIGSERIAL PRIMARY KEY,
+    ledger    BIGINT NOT NULL,
+    tx_hash   TEXT NOT NULL,
+    contract  TEXT NOT NULL,
+    raw_event JSONB NOT NULL,
+    error     TEXT NOT NULL,
+    seen_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS dead_letters_ledger_idx ON dead_letters (ledger DESC);
+
 INSERT INTO indexer_state (id, cursor_ledger) VALUES (1, 0)
 ON CONFLICT (id) DO NOTHING;
 `
@@ -439,6 +453,31 @@ func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contra
 		ON CONFLICT (event_key) DO NOTHING`,
 		hex.EncodeToString(key[:]), ledger, txHash, contract, event, raw)
 	return err
+}
+
+// RecordDeadLetter persists an event that failed to decode, raw payload and
+// decode error included, so a decode regression is inspectable instead of
+// only a log line that scrolls away. rawEvent is marshaled as-is; callers pass
+// the original rpc.Event (or any JSON-able value) so the recorded payload is
+// exactly what the RPC returned.
+func (s *Store) RecordDeadLetter(ctx context.Context, ledger int64, txHash, contract string, rawEvent any, decodeErr string) error {
+	payload, err := json.Marshal(rawEvent)
+	if err != nil {
+		return fmt.Errorf("marshal dead letter payload: %w", err)
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO dead_letters (ledger, tx_hash, contract, raw_event, error)
+		VALUES ($1, $2, $3, $4, $5)`,
+		ledger, txHash, contract, payload, decodeErr)
+	return err
+}
+
+// DeadLetterCount returns how many events have ever failed to decode, for
+// visibility alongside the Prometheus counter.
+func (s *Store) DeadLetterCount(ctx context.Context) (int64, error) {
+	var n int64
+	err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM dead_letters`).Scan(&n)
+	return n, err
 }
 
 // ----- read model types ------------------------------------------------------

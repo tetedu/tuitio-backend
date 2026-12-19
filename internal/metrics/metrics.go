@@ -40,6 +40,10 @@ var (
 		Help:    "API request latency in seconds, labelled by method and status code.",
 		Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1},
 	}, []string{"method", "code"})
+	indexerDecodeFailures = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "tuitio_indexer_decode_failures_total",
+		Help: "Total number of contract events that failed to decode and were written to the dead-letter table.",
+	})
 )
 
 func init() {
@@ -49,7 +53,15 @@ func init() {
 		httpInFlight,
 		httpRequestsTotal,
 		httpRequestDuration,
+		indexerDecodeFailures,
 	)
+}
+
+// IncDecodeFailure records one event that failed to decode. Call this
+// alongside persisting the event to the dead-letter table, so a spike here
+// always has a corresponding row to inspect.
+func IncDecodeFailure() {
+	indexerDecodeFailures.Inc()
 }
 
 // SetIndexerLag records how far the indexer is behind. A negative lag (the
