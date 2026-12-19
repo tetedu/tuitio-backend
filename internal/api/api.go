@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,14 +22,52 @@ import (
 // default 10s poll so one slow RPC round-trip cannot flap readiness.
 const defaultReadyMaxStale = 120 * time.Second
 
+// rpcPinger is the one call the RPC healthcheck needs. It is a narrow
+// interface (rather than *rpc.Client directly) so tests can fake an
+// unreachable or slow RPC endpoint without an httptest server.
+type rpcPinger interface {
+	Ping(ctx context.Context) error
+}
+
+// rpcPingTimeout bounds how long GET /healthz/rpc waits on the RPC endpoint,
+// so a hung upstream reports "unreachable" instead of hanging the health
+// check itself.
+const rpcPingTimeout = 5 * time.Second
+
 type Server struct {
 	store         *store.Store
 	broker        *activity.Broker
 	readyMaxStale time.Duration
+	rpc           rpcPinger
+
+	// accessLogSampleRate controls LoggingMiddleware's sampling of successful
+	// requests; see WithAccessLogSampleRate. 0 behaves as 1 (log everything).
+	accessLogSampleRate float64
+	// rand overrides the sampling source in tests; nil uses rand.Float64.
+	rand func() float64
 }
 
 func New(st *store.Store) *Server {
-	return &Server{store: st, readyMaxStale: defaultReadyMaxStale}
+	return &Server{store: st, readyMaxStale: defaultReadyMaxStale, accessLogSampleRate: 1}
+}
+
+// WithAccessLogSampleRate sets the fraction of successful (status < 400)
+// requests LoggingMiddleware logs; errors are always logged regardless. A
+// value outside (0, 1] keeps the default of 1 (log everything), so this is
+// opt-in and never silently drops logs an operator has not asked to sample.
+func (s *Server) WithAccessLogSampleRate(rate float64) *Server {
+	if rate > 0 && rate <= 1 {
+		s.accessLogSampleRate = rate
+	}
+	return s
+}
+
+// SetRPCClient attaches the Soroban RPC client that backs GET /healthz/rpc.
+// Without it the endpoint reports 503, matching how GET /healthz reports 503
+// without a store.
+func (s *Server) SetRPCClient(c rpcPinger) *Server {
+	s.rpc = c
+	return s
 }
 
 // WithReadinessMaxStale sets how stale the indexer may be and still report
@@ -60,6 +99,7 @@ func (s *Server) routes() []route {
 	return []route{
 		{"GET", "/{$}", s.index},
 		{"GET", "/healthz", s.health},
+		{"GET", "/healthz/rpc", s.healthRPC},
 		{"GET", "/readyz", s.ready},
 		{"GET", "/api/institutions", s.institutions},
 		{"GET", "/api/institutions/{address}", s.institution},
@@ -106,6 +146,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		"network":     "testnet",
 		"endpoints": []string{
 			"GET /healthz",
+			"GET /healthz/rpc",
 			"GET /readyz",
 			"GET /api/institutions",
 			"GET /api/institutions/{address}",
@@ -133,6 +174,25 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := s.store.Stats(r.Context()); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// healthRPC reports whether the Soroban RPC endpoint is reachable, distinct
+// from GET /healthz's database check. The two fail independently — an RPC
+// outage leaves the database and read model fine, but the indexer cannot make
+// progress — so folding this into /healthz would mask which dependency is
+// actually down.
+func (s *Server) healthRPC(w http.ResponseWriter, r *http.Request) {
+	if s.rpc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not configured"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), rpcPingTimeout)
+	defer cancel()
+	if err := s.rpc.Ping(ctx); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unreachable", "error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
