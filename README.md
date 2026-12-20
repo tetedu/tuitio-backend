@@ -176,7 +176,8 @@ Render deletes a **free** Postgres 30 days after it is created. When that
 happens the service cannot resolve the database host and crash-loops on boot
 with `hostname resolving error: lookup dpg-… no such host`. (The connect-retry
 above only rides out a database that is *waking*; it cannot conjure a deleted
-one.) To recover:
+one.) Automated S3 backups and the restore procedure are covered in the
+[database backup guide](docs/database-backups.md). To recover:
 
 - **Blueprint re-sync (recommended).** Render Dashboard → Blueprints → the
   Tuitio blueprint → Sync. Because [render.yaml](render.yaml) declares both the
