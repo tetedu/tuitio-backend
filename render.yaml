@@ -3,7 +3,7 @@ services:
     name: tuitio-backend
     runtime: docker
     plan: free
-    healthCheckPath: /healthz
+    healthCheckPath: /readyz
     envVars:
       - key: DATABASE_URL
         fromDatabase:

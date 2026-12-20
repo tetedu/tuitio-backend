@@ -155,7 +155,11 @@ fast), `DB_WRITE_BATCH_SIZE` (maximum event rows per multi-row insert, default
 
 A Render blueprint is included ([render.yaml](render.yaml)): web service from
 the Dockerfile plus a co-located Postgres, wired with the internal connection
-string.
+string. Render checks `/readyz` before routing traffic to a deployment; the
+probe requires a reachable database and a recently progressing indexer, unlike
+the process/database-only `/healthz` liveness probe. See the
+[blue-green deployment guide](docs/blue-green-deployments.md) for the rollout
+and migration compatibility requirements.
 
 The demo runs on Render's free tier, which spins the service down after about
 15 minutes of inactivity, so the first request afterwards pays a cold start. A
