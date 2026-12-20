@@ -120,6 +120,14 @@ func TestRecordIndexerProgressSetsLag(t *testing.T) {
 	}
 }
 
+func TestSetUnusedIndexCandidates(t *testing.T) {
+	SetUnusedIndexCandidates(3)
+	body := scrape(t, mustServer(t))
+	if !strings.Contains(body, "tuitio_postgres_unused_index_candidates 3") {
+		t.Errorf("expected 3 unused index candidates, got:\n%s", body)
+	}
+}
+
 // mustServer builds a standalone /metrics server for direct scrape tests.
 func mustServer(t *testing.T) *httptest.Server {
 	t.Helper()

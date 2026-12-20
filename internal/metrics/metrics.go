@@ -27,6 +27,10 @@ var (
 		Name: "tuitio_indexer_last_progress_unix_seconds",
 		Help: "Unix time of the indexer's last recorded progress, or 0 if never.",
 	})
+	unusedIndexCandidates = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "tuitio_postgres_unused_index_candidates",
+		Help: "Number of non-constraint indexes with no recorded scans since PostgreSQL statistics were reset.",
+	})
 	httpInFlight = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "tuitio_http_requests_in_flight",
 		Help: "Number of API requests currently being handled.",
@@ -46,6 +50,7 @@ func init() {
 	Registry.MustRegister(
 		indexerLag,
 		indexerLastProgress,
+		unusedIndexCandidates,
 		httpInFlight,
 		httpRequestsTotal,
 		httpRequestDuration,
@@ -66,6 +71,11 @@ func SetIndexerLag(ledgersBehind int64) {
 func RecordIndexerProgress(cursor, latest int64) {
 	SetIndexerLag(latest - cursor)
 	indexerLastProgress.Set(float64(time.Now().Unix()))
+}
+
+// SetUnusedIndexCandidates records the number of indexes that warrant review.
+func SetUnusedIndexCandidates(count int) {
+	unusedIndexCandidates.Set(float64(count))
 }
 
 // Handler returns the Prometheus scrape endpoint handler bound to Registry.

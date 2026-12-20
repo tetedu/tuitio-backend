@@ -44,7 +44,10 @@ them into a Postgres read model the frontend can query.
 | `GET /api/stats` | protocol counters |
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
 | `GET /openapi.json` | OpenAPI 3.1 description of every route above; a drift test keeps it in sync |
-| `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request-duration histogram) |
+| `GET /metrics` | Prometheus metrics (indexer lag, unused-index candidates, event/RPC counters, request-duration histogram) |
+
+See [PostgreSQL index usage monitoring](docs/index-usage.md) for interpreting
+the unused-index metric.
 
 ### List pagination
 

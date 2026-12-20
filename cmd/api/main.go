@@ -17,6 +17,7 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/config"
 	"github.com/tetedu/tuitio-backend/internal/indexer"
 	"github.com/tetedu/tuitio-backend/internal/log"
+	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/reconcile"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
@@ -98,6 +99,7 @@ func main() {
 	}()
 
 	go ix.Run(ctx)
+	go monitorIndexUsage(ctx, st)
 
 	srv := &http.Server{
 		Addr: net.JoinHostPort(cfg.Host, cfg.Port),
@@ -123,4 +125,41 @@ func main() {
 		slog.Default().Error("api shutdown", "error", err)
 	}
 	os.Exit(0)
+}
+
+func monitorIndexUsage(ctx context.Context, st *store.Store) {
+	const interval = 24 * time.Hour
+	report := func() {
+		indexes, err := st.IndexUsage(ctx)
+		if err != nil {
+			slog.Default().ErrorContext(ctx, "query index usage", "error", err)
+			return
+		}
+		candidates := 0
+		for _, index := range indexes {
+			slog.Default().InfoContext(ctx, "postgres index usage",
+				"schema", index.Schema, "table", index.Table, "index", index.Index,
+				"scans", index.Scans, "tuples_read", index.TuplesRead,
+				"tuples_fetched", index.TuplesFetched, "size_bytes", index.SizeBytes)
+			if index.DropCandidate && index.Scans == 0 {
+				candidates++
+				slog.Default().WarnContext(ctx, "postgres index has no recorded scans; review before dropping",
+					"schema", index.Schema, "table", index.Table, "index", index.Index,
+					"size_bytes", index.SizeBytes)
+			}
+		}
+		metrics.SetUnusedIndexCandidates(candidates)
+	}
+
+	report()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			report()
+		}
+	}
 }
