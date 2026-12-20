@@ -40,6 +40,7 @@ func main() {
 		store.PoolConfig{
 			MaxConns:            cfg.DBMaxConns,
 			MaxConnLifetimeSecs: cfg.DBMaxConnLifetimeSeconds,
+			WriteBatchSize:      cfg.DBWriteBatchSize,
 		})
 	if err != nil {
 		slog.Default().Error("store connect failed", "error", err)
