@@ -62,11 +62,13 @@ if [ "$key" = "None" ] || [ -z "$key" ]; then
 fi
 docker run --rm --network host -v "$workdir:/backup" \
 	-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION \
+	--user "$(id -u):$(id -g)" -e HOME=/tmp \
 	--entrypoint aws "$image" s3 cp "s3://${S3_BUCKET}/${key}" /backup/restore.dump \
 	--endpoint-url "$S3_ENDPOINT" --only-show-errors
 
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE backup_restore_test;"
 docker run --rm --network host -v "$workdir:/backup" \
+	--user "$(id -u):$(id -g)" \
 	-e BACKUP_FILE=/backup/restore.dump -e RESTORE_DATABASE_URL \
 	--entrypoint sh "$image" /usr/local/bin/tuitio-restore
 
