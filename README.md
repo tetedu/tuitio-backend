@@ -46,6 +46,26 @@ them into a Postgres read model the frontend can query.
 | `GET /openapi.json` | OpenAPI 3.1 description of every route above; a drift test keeps it in sync |
 | `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request-duration histogram) |
 
+### API versioning
+
+API routes are selected by URL prefix through a router-level version
+multiplexer that delegates each prefix to its own handler set:
+
+- **`/api/v1/...`** — the current stable contract.
+- **`/api/v2/...`** — the next breaking-change line. Breaking changes ship
+  here, never in an existing version.
+- **`/api/...`** — unversioned, deprecated alias of `/api/v1`. Responses carry
+  a `Deprecation: true` header and a `Link` header pointing at the replacement
+  URL.
+
+**Deprecation policy:** a deprecated version keeps working unchanged for a
+minimum 90-day overlap after its replacement is published, then is removed.
+The policy is also documented in the OpenAPI spec (`GET /openapi.json`,
+`x-deprecation-policy`).
+
+The endpoints below are listed with the unversioned path; prefix them with
+`/api/v1` (or `/api/v2`) to pin a version.
+
 ### List pagination
 
 `/api/institutions`, `/api/grants` and `/api/activity` accept cursor pagination so

@@ -53,12 +53,16 @@ func (r *bodyRecorder) Write(b []byte) (int, error) {
 }
 
 func (m *cacheMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Match path rules against the unversioned form so /api/v1/indexer and
+	// /api/v1/activity/stream get the same no-store and stream handling as
+	// the legacy /api/* alias.
+	endpoint := unversionedAPIPath(r.URL.Path)
 	switch {
-	case r.URL.Path == "/healthz" || r.URL.Path == "/api/indexer":
+	case endpoint == "/healthz" || endpoint == "/api/indexer":
 		w.Header().Set("Cache-Control", "no-store")
 		m.next.ServeHTTP(w, r)
 		return
-	case r.URL.Path == "/api/activity/stream":
+	case endpoint == "/api/activity/stream":
 		// A Server-Sent Events response is open-ended and must reach the client
 		// incrementally. bodyRecorder buffers the whole body and never returns
 		// for a stream, and it does not forward Flush, so wrapping it here would

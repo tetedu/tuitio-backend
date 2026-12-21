@@ -135,8 +135,10 @@ func mustServer(t *testing.T) *httptest.Server {
 // calls the handler without the middleware.
 func TestMetricsMiddlewarePreservesFlusher(t *testing.T) {
 	var sawFlusher, flushed bool
+	done := make(chan struct{})
 
 	handler := MetricsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
 		f, ok := w.(http.Flusher)
 		sawFlusher = ok
 		if !ok {
@@ -158,6 +160,14 @@ func TestMetricsMiddlewarePreservesFlusher(t *testing.T) {
 		t.Fatalf("get: %v", err)
 	}
 	defer resp.Body.Close()
+
+	// The client can observe the flushed headers before the handler goroutine
+	// returns from Flush; wait for the handler so the flags are not read mid-flight.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not finish")
+	}
 
 	if !sawFlusher {
 		t.Error("handler did not see an http.Flusher through MetricsMiddleware")
