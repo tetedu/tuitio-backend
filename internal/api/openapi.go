@@ -88,6 +88,8 @@ func openAPIPaths() map[string]any {
 					queryParam("sponsor", "Filter by sponsor Stellar address"),
 					queryParam("institution", "Filter by institution Stellar address"),
 					queryParam("status", "Filter by grant status (e.g. active)"),
+					queryParam("beneficiary", "Filter by beneficiary Stellar address"),
+					queryParam("token", "Filter by token contract address"),
 				},
 				"responses": map[string]any{"200": responseRef("Grants")},
 			},
@@ -127,6 +129,36 @@ func openAPIPaths() map[string]any {
 					"200": responseRef("Terms"),
 					"400": errorResponse(),
 					"404": errorResponse(),
+				},
+			},
+		},
+		"/api/grants/{id}/activity": map[string]any{
+			"get": map[string]any{
+				"summary":     "Audit events scoped to one grant",
+				"operationId": "listGrantActivity",
+				"parameters": []map[string]any{
+					pathParam("id", "Numeric grant id"),
+					queryParam("limit", "Maximum number of events to return (default 50)"),
+					queryParam("cursor", "Opaque cursor from a previous page"),
+				},
+				"responses": map[string]any{
+					"200": responseRef("ActivityPage"),
+					"400": errorResponse(),
+					"404": errorResponse(),
+				},
+			},
+		},
+		"/api/search": map[string]any{
+			"get": map[string]any{
+				"summary":     "Search institutions and grants by address prefix",
+				"operationId": "searchAddresses",
+				"parameters": []map[string]any{
+					queryParam("q", "Address prefix (letters and digits)"),
+					queryParam("limit", "Maximum number of results per list (default 50)"),
+				},
+				"responses": map[string]any{
+					"200": responseRef("SearchResults"),
+					"400": errorResponse(),
 				},
 			},
 		},
@@ -192,9 +224,15 @@ func openAPISchemas() map[string]any {
 	str := func() map[string]any { return map[string]any{"type": "string"} }
 	integer := func() map[string]any { return map[string]any{"type": "integer"} }
 	return map[string]any{
-		"Error": map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"error": str()},
+		"Problem": map[string]any{
+			"type":     "object",
+			"required": []string{"type", "title", "status", "detail"},
+			"properties": map[string]any{
+				"type":   str(),
+				"title":  str(),
+				"status": integer(),
+				"detail": str(),
+			},
 		},
 		"Status": map[string]any{
 			"type":       "object",
@@ -301,6 +339,21 @@ func openAPISchemas() map[string]any {
 			},
 		},
 		"ActivityList": arrayOf("Activity"),
+		"ActivityPage": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items":       arrayOf("Activity"),
+				"next_cursor": str(),
+				"next_url":    str(),
+			},
+		},
+		"SearchResults": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"institutions": arrayOf("Institution"),
+				"grants":       arrayOf("Grant"),
+			},
+		},
 		"Stats": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -342,12 +395,14 @@ func responseRef(ref string) map[string]any {
 	}
 }
 
+// errorResponse documents the RFC 7807 problem+json body returned by every
+// error response.
 func errorResponse() map[string]any {
 	return map[string]any{
-		"description": "Error",
+		"description": "Error (RFC 7807 problem+json)",
 		"content": map[string]any{
-			"application/json": map[string]any{
-				"schema": map[string]any{"$ref": "#/components/schemas/Error"},
+			"application/problem+json": map[string]any{
+				"schema": map[string]any{"$ref": "#/components/schemas/Problem"},
 			},
 		},
 	}

@@ -26,6 +26,7 @@ func TestRoutesAreWired(t *testing.T) {
 		"/healthz", "/readyz", "/api/institutions", "/api/institutions/GTEST",
 		"/api/institutions/GTEST/stats",
 		"/api/grants", "/api/grants/due", "/api/grants/0", "/api/grants/0/terms",
+		"/api/grants/0/activity", "/api/search",
 		"/api/activity", "/api/activity/stream", "/api/stats",
 	}
 	for _, p := range paths {
@@ -314,10 +315,172 @@ func TestGrantIDValidation(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("id %q: expected 400, got %d", id, rec.Code)
 		}
-		var body map[string]string
+		var body problem
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Errorf("id %q: body not json: %v", id, err)
 		}
+		if body.Status != http.StatusBadRequest || body.Detail == "" {
+			t.Errorf("id %q: problem = %+v, want status 400 with detail", id, body)
+		}
+	}
+}
+
+// TestProblemJSONError checks an error response uses the RFC 7807 shape and
+// media type instead of the old {error} object.
+func TestProblemJSONError(t *testing.T) {
+	srv := newTestServer(t)
+	mux := srv.Routes()
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/institutions/UNKNOWN", nil))
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/problem+json" {
+		t.Errorf("content-type = %q, want application/problem+json", ct)
+	}
+	var body problem
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode problem: %v", err)
+	}
+	if body.Type != "about:blank" || body.Title != "Not Found" || body.Status != 404 || body.Detail != "institution not found" {
+		t.Errorf("problem = %+v", body)
+	}
+}
+
+// TestGrantsFilterByBeneficiaryAndToken checks the grants list narrows on the
+// two new filters, alone and combined, without disturbing the older ones.
+func TestGrantsFilterByBeneficiaryAndToken(t *testing.T) {
+	srv := newTestServer(t)
+	mux := srv.Routes()
+
+	cases := []struct {
+		query string
+		want  int
+	}{
+		{"beneficiary=GSTUDENT", 2},
+		{"beneficiary=GNOBODY", 0},
+		{"token=CTOKEN", 2},
+		{"token=COTHER", 0},
+		{"beneficiary=GSTUDENT&token=CTOKEN", 2},
+		{"beneficiary=GSTUDENT&status=disputed", 0},
+	}
+	for _, c := range cases {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants?"+c.query, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, body = %s", c.query, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Items []store.Grant `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: decode: %v", c.query, err)
+		}
+		if len(body.Items) != c.want {
+			t.Errorf("%s: items = %d, want %d", c.query, len(body.Items), c.want)
+		}
+	}
+}
+
+// TestSearchAddressPrefix checks the search endpoint matches institutions and
+// grants by address prefix, rejects an empty query, and treats wildcards as
+// literal characters.
+func TestSearchAddressPrefix(t *testing.T) {
+	srv := newTestServer(t)
+	mux := srv.Routes()
+
+	casePrefix := func(q string) store.SearchResults {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search?q="+q, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("q=%s: status = %d, body = %s", q, rec.Code, rec.Body.String())
+		}
+		var res store.SearchResults
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("q=%s: decode: %v", q, err)
+		}
+		return res
+	}
+
+	if got := casePrefix("GSC"); len(got.Institutions) != 1 || len(got.Grants) != 2 {
+		t.Errorf("q=GSC: institutions = %d grants = %d, want 1 and 2", len(got.Institutions), len(got.Grants))
+	}
+	if got := casePrefix("gst"); len(got.Institutions) != 0 || len(got.Grants) != 2 {
+		t.Errorf("q=gst: institutions = %d grants = %d, want 0 and 2", len(got.Institutions), len(got.Grants))
+	}
+	if got := casePrefix("ZZZ"); len(got.Institutions) != 0 || len(got.Grants) != 0 {
+		t.Errorf("q=ZZZ: got %+v, want empty", got)
+	}
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("missing q: status = %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search?q=G%25", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("wildcard q: status = %d, want 400", rec.Code)
+	}
+}
+
+// TestGrantActivityScoped checks the per-grant activity feed returns only that
+// grant's events and follows pagination, and that unknown grants 404.
+func TestGrantActivityScoped(t *testing.T) {
+	srv := newTestServer(t)
+	ctx := context.Background()
+	for _, ev := range []struct {
+		ledger  int64
+		tx      string
+		grantID int64
+	}{
+		{200, "a1", 0}, {201, "a2", 1}, {202, "a3", 0},
+	} {
+		if err := srv.store.RecordActivity(ctx, ev.ledger, ev.tx, "escrow", "grant_created", map[string]any{"GrantID": ev.grantID}, ""); err != nil {
+			t.Fatalf("record activity: %v", err)
+		}
+	}
+
+	mux := srv.Routes()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants/0/activity?limit=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var page struct {
+		Items      []store.Activity `json:"items"`
+		NextCursor string           `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].TxHash != "a3" {
+		t.Fatalf("first page = %+v, want one row a3", page.Items)
+	}
+	if page.NextCursor == "" {
+		t.Fatal("expected a next cursor for the second grant-0 event")
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants/0/activity?cursor="+page.NextCursor, nil))
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode page 2: %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].TxHash != "a1" {
+		t.Errorf("second page = %+v, want one row a1", page.Items)
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants/999/activity", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("unknown grant: status = %d, want 404", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants/0/activity?cursor=bad", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("bad cursor: status = %d, want 400", rec.Code)
 	}
 }
 

@@ -35,10 +35,12 @@ them into a Postgres read model the frontend can query.
 | `GET /api/institutions?limit=&cursor=` | registered institutions, keyset-paginated on `(registered_at, address)` |
 | `GET /api/institutions/{address}` | one institution |
 | `GET /api/institutions/{address}/stats` | per-institution grant & term totals (grants_total, terms_released, terms_refunded, total_released, dispute_rate — a share of *attested* terms, since an unattested term has no recorded state to dispute) |
-| `GET /api/grants?sponsor=&institution=&status=&limit=&cursor=` | grants, filterable and keyset-paginated on `grant_id` |
+| `GET /api/grants?sponsor=&institution=&status=&beneficiary=&token=&limit=&cursor=` | grants, filterable by sponsor, institution, status, beneficiary or token and keyset-paginated on `grant_id` |
 | `GET /api/grants/due?as_of=&limit=` | settlement queue: each active grant's current term that is attested, past its dispute window, and whose institution is still verified — mirrors the contract's `settleable` view from the read model. `as_of` (unix seconds, default now) lets you preview later; the response echoes it |
 | `GET /api/grants/{id}` | one grant with escrowed amount |
 | `GET /api/grants/{id}/terms` | every term, defaulting to `pending` like the contract |
+| `GET /api/grants/{id}/activity?limit=&cursor=` | audit events scoped to one grant, keyset-paginated on `(ledger, seen_at)` |
+| `GET /api/search?q=&limit=` | address-prefix search over institution addresses and grant sponsor, beneficiary and institution addresses |
 | `GET /api/activity?limit=&cursor=` | raw event audit feed, keyset-paginated on `(ledger, seen_at)` |
 | `GET /api/activity/stream` | Server-Sent Events stream of live activity (text/event-stream) |
 | `GET /api/stats` | protocol counters |
@@ -62,6 +64,18 @@ the API stays fast as the index grows:
   for institutions; `grant_id DESC` for grants; `ledger DESC, seen_at DESC` for
   activity), and the cursor encodes the last row's sort keys, so pages never
   skip or duplicate rows as the underlying data changes.
+
+### Error responses
+
+Every error response is an RFC 7807 `application/problem+json` body:
+
+```json
+{"type":"about:blank","title":"Not Found","status":404,"detail":"grant not found"}
+```
+
+`title` is the standard HTTP reason phrase, `status` repeats the HTTP code and
+`detail` says what went wrong. Clients no longer need to parse the old ad-hoc
+`{"error":"..."}` object.
 
 ## Verify in 3 minutes
 

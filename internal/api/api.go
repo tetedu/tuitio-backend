@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -82,6 +83,8 @@ func (s *Server) routes() []route {
 		{"GET", "/api/grants/due", s.dueTerms},
 		{"GET", "/api/grants/{id}", s.grant},
 		{"GET", "/api/grants/{id}/terms", s.terms},
+		{"GET", "/api/grants/{id}/activity", s.grantActivity},
+		{"GET", "/api/search", s.search},
 		{"GET", "/api/activity", s.activity},
 		{"GET", "/api/activity/stream", s.activityStream},
 		{"GET", "/api/stats", s.stats},
@@ -124,10 +127,12 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/institutions",
 			"GET /api/institutions/{address}",
 			"GET /api/institutions/{address}/stats",
-			"GET /api/grants?sponsor=&institution=&status=&limit=&cursor=",
+			"GET /api/grants?sponsor=&institution=&status=&beneficiary=&token=&limit=&cursor=",
 			"GET /api/grants/due?as_of=&limit=",
 			"GET /api/grants/{id}",
 			"GET /api/grants/{id}/terms",
+			"GET /api/grants/{id}/activity?limit=&cursor=",
+			"GET /api/search?q=&limit=",
 			"GET /api/activity?limit=&cursor=",
 			"GET /api/activity/stream",
 			"GET /api/stats",
@@ -253,12 +258,57 @@ func (s *Server) grants(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	q := r.URL.Query()
-	items, next, err := s.store.GrantsPage(r.Context(), q.Get("sponsor"), q.Get("institution"), q.Get("status"), cursor, limit)
+	filter := store.GrantFilter{
+		Sponsor:     q.Get("sponsor"),
+		Institution: q.Get("institution"),
+		Status:      q.Get("status"),
+		Beneficiary: q.Get("beneficiary"),
+		Token:       q.Get("token"),
+	}
+	items, next, err := s.store.GrantsPageFiltered(r.Context(), filter, cursor, limit)
 	if err != nil {
 		writeInternal(w, r, "list grants", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
+}
+
+// search matches an address prefix against institution addresses and against
+// the sponsor, beneficiary and institution addresses of grants, so a UI search
+// box can resolve any known account with one request.
+func (s *Server) search(w http.ResponseWriter, r *http.Request) {
+	q := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("q")))
+	if q == "" {
+		writeError(w, http.StatusBadRequest, "q is required")
+		return
+	}
+	if !isAddressPrefix(q) {
+		writeError(w, http.StatusBadRequest, "q must contain only letters and digits")
+		return
+	}
+	limit, err := store.ParsePageLimit(r.URL.Query().Get("limit"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "limit must be an integer between 1 and 200")
+		return
+	}
+	res, err := s.store.SearchAddresses(r.Context(), q, limit)
+	if err != nil {
+		writeInternal(w, r, "search addresses", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// isAddressPrefix reports whether q is made only of letters and digits, the
+// character set of a Stellar address. This keeps SQL LIKE wildcards out of the
+// prefix and returns a clear 400 for junk input.
+func isAddressPrefix(q string) bool {
+	for _, c := range q {
+		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 // dueTerms serves the settlement queue: the terms releasable as of now (or a
@@ -321,6 +371,35 @@ func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+// grantActivity serves the audit events of a single grant, so the grant detail
+// page gets its own history without client-side filtering of /api/activity.
+func (s *Server) grantActivity(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	if _, err := s.store.Grant(r.Context(), id); errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "grant not found")
+		return
+	}
+	limit, cursor, ok := s.pageParams(w, r)
+	if !ok {
+		return
+	}
+	if cursor != "" {
+		if _, _, err := store.DecodeActivityCursor(cursor); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+	}
+	items, next, err := s.store.GrantActivityPage(r.Context(), id, cursor, limit)
+	if err != nil {
+		writeInternal(w, r, "list grant activity", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
 }
 
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
@@ -481,8 +560,25 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	}
 }
 
+// problem is the RFC 7807 problem+json body returned by every error response,
+// so clients parse failures with one shape instead of the old ad-hoc {error}.
+// Type is "about:blank" (the RFC default) because the API has no problem type
+// registry; Title is the standard reason phrase for the status code, and Detail
+// carries the specific message.
+type problem struct {
+	Type   string `json:"type"`
+	Title  string `json:"title"`
+	Status int    `json:"status"`
+	Detail string `json:"detail"`
+}
+
 func writeError(w http.ResponseWriter, code int, msg string) {
-	writeJSON(w, code, map[string]string{"error": msg})
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(code)
+	body := problem{Type: "about:blank", Title: http.StatusText(code), Status: code, Detail: msg}
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		slog.Default().Error("write problem response", "error", err)
+	}
 }
 
 func writeInternal(w http.ResponseWriter, r *http.Request, op string, err error) {

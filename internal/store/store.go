@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -179,6 +180,12 @@ CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
 CREATE INDEX IF NOT EXISTS grants_sponsor_idx ON grants (sponsor, grant_id DESC);
 CREATE INDEX IF NOT EXISTS grants_institution_idx ON grants (institution, grant_id DESC);
 CREATE INDEX IF NOT EXISTS grants_status_idx ON grants (status, grant_id DESC);
+CREATE INDEX IF NOT EXISTS grants_beneficiary_idx ON grants (beneficiary, grant_id DESC);
+CREATE INDEX IF NOT EXISTS grants_token_idx ON grants (token, grant_id DESC);
+
+-- Activity is scoped to one grant through the GrantID field in its JSON
+-- payload, so the per-grant feed needs an expression index to stay fast.
+CREATE INDEX IF NOT EXISTS activity_grant_idx ON activity ((payload->>'GrantID'));
 
 -- InstitutionsPage keyset-paginates on (registered_at, address); the primary
 -- key alone (address) cannot serve that order.
@@ -584,8 +591,24 @@ func (s *Store) Institution(ctx context.Context, address string) (Institution, e
 	return i, err
 }
 
+// GrantFilter holds the optional fields a grants list may be narrowed by. An
+// empty field means "no filter on this column". Beneficiary and token let a
+// student or a single asset's grants be queried directly.
+type GrantFilter struct {
+	Sponsor     string
+	Institution string
+	Status      string
+	Beneficiary string
+	Token       string
+}
+
 // Grants lists grants with optional sponsor / institution / status filters.
 func (s *Store) Grants(ctx context.Context, sponsor, institution, status string) ([]Grant, error) {
+	return s.GrantsFiltered(ctx, GrantFilter{Sponsor: sponsor, Institution: institution, Status: status})
+}
+
+// GrantsFiltered lists grants matching every non-empty field of f.
+func (s *Store) GrantsFiltered(ctx context.Context, f GrantFilter) ([]Grant, error) {
 	sql := `
 		SELECT grant_id, sponsor, beneficiary, institution, token, term_amount, terms_total, next_term, status, created_at,
 		       CASE WHEN status = 'active' THEN term_amount * (terms_total - next_term) ELSE 0 END AS locked_amount
@@ -593,8 +616,10 @@ func (s *Store) Grants(ctx context.Context, sponsor, institution, status string)
 		WHERE ($1 = '' OR sponsor = $1)
 		  AND ($2 = '' OR institution = $2)
 		  AND ($3 = '' OR status = $3)
+		  AND ($4 = '' OR beneficiary = $4)
+		  AND ($5 = '' OR token = $5)
 		ORDER BY grant_id DESC`
-	rows, err := s.pool.Query(ctx, sql, sponsor, institution, status)
+	rows, err := s.pool.Query(ctx, sql, f.Sponsor, f.Institution, f.Status, f.Beneficiary, f.Token)
 	if err != nil {
 		return nil, err
 	}
@@ -608,6 +633,77 @@ func (s *Store) Grants(ctx context.Context, sponsor, institution, status string)
 		out = append(out, g)
 	}
 	return out, rows.Err()
+}
+
+// SearchResults is the address-prefix search response: the institutions whose
+// address starts with the prefix, and the grants whose sponsor, beneficiary or
+// institution address does.
+type SearchResults struct {
+	Institutions []Institution `json:"institutions"`
+	Grants       []Grant       `json:"grants"`
+}
+
+// SearchAddresses finds institutions and grants by an address prefix. Matching
+// is case-insensitive because Stellar addresses are upper-case but clients may
+// type lower-case. Wildcards in the prefix are treated literally, so a search
+// for "G%" does not match every address. Both lists are capped at limit.
+func (s *Store) SearchAddresses(ctx context.Context, prefix string, limit int) (SearchResults, error) {
+	res := SearchResults{Institutions: []Institution{}, Grants: []Grant{}}
+	prefix = strings.ToUpper(prefix)
+	if prefix == "" {
+		return res, nil
+	}
+	if limit < 1 || limit > MaxPageLimit {
+		limit = DefaultPageLimit
+	}
+	// Escape LIKE metacharacters so the prefix always matches literally.
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix)
+	pattern := escaped + "%"
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT address, payout, name, country, status, registered_at
+		FROM institutions
+		WHERE address LIKE $1 ESCAPE '\'
+		ORDER BY registered_at DESC, address DESC
+		LIMIT $2`, pattern, limit)
+	if err != nil {
+		return res, err
+	}
+	for rows.Next() {
+		var i Institution
+		if err := rows.Scan(&i.Address, &i.Payout, &i.Name, &i.Country, &i.Status, &i.RegisteredAt); err != nil {
+			rows.Close()
+			return res, err
+		}
+		res.Institutions = append(res.Institutions, i)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return res, err
+	}
+	rows.Close()
+
+	rows, err = s.pool.Query(ctx, `
+		SELECT grant_id, sponsor, beneficiary, institution, token, term_amount, terms_total, next_term, status, created_at,
+		       CASE WHEN status = 'active' THEN term_amount * (terms_total - next_term) ELSE 0 END AS locked_amount
+		FROM grants
+		WHERE sponsor LIKE $1 ESCAPE '\'
+		   OR beneficiary LIKE $1 ESCAPE '\'
+		   OR institution LIKE $1 ESCAPE '\'
+		ORDER BY grant_id DESC
+		LIMIT $2`, pattern, limit)
+	if err != nil {
+		return res, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var g Grant
+		if err := rows.Scan(&g.GrantID, &g.Sponsor, &g.Beneficiary, &g.Institution, &g.Token, &g.TermAmount, &g.TermsTotal, &g.NextTerm, &g.Status, &g.CreatedAt, &g.LockedAmount); err != nil {
+			return res, err
+		}
+		res.Grants = append(res.Grants, g)
+	}
+	return res, rows.Err()
 }
 
 func (s *Store) Grant(ctx context.Context, grantID int64) (Grant, error) {
