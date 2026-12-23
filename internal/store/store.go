@@ -16,6 +16,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// PoolConfig holds connection-pool tuning knobs exposed through environment
+// variables so the service works well behind a connection-limited free-tier
+// Postgres without a code change.
+type PoolConfig struct {
+	MaxConns            int32
+	MaxConnLifetimeSecs int
+}
+
 type Store struct {
 	pool *pgxpool.Pool
 
@@ -24,12 +32,20 @@ type Store struct {
 	statsAt     time.Time
 }
 
-func Connect(ctx context.Context, databaseURL string) (*Store, error) {
+func Connect(ctx context.Context, databaseURL string, opts ...PoolConfig) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
 	cfg.MaxConns = 4
+	if len(opts) > 0 {
+		if opts[0].MaxConns > 0 {
+			cfg.MaxConns = opts[0].MaxConns
+		}
+		if opts[0].MaxConnLifetimeSecs > 0 {
+			cfg.MaxConnLifetime = time.Duration(opts[0].MaxConnLifetimeSecs) * time.Second
+		}
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
@@ -51,11 +67,11 @@ func Connect(ctx context.Context, databaseURL string) (*Store, error) {
 // riding them out. It retries with capped exponential backoff until Connect
 // succeeds, maxWait elapses, or ctx is cancelled; maxWait <= 0 tries exactly
 // once (the fail-fast behaviour of plain Connect).
-func ConnectWithRetry(ctx context.Context, databaseURL string, maxWait time.Duration) (*Store, error) {
+func ConnectWithRetry(ctx context.Context, databaseURL string, maxWait time.Duration, opts ...PoolConfig) (*Store, error) {
 	var st *Store
 	err := retryUntil(ctx, maxWait, 500*time.Millisecond, 5*time.Second, func() error {
 		var err error
-		st, err = Connect(ctx, databaseURL)
+		st, err = Connect(ctx, databaseURL, opts...)
 		return err
 	})
 	return st, err
@@ -153,6 +169,7 @@ CREATE TABLE IF NOT EXISTS activity (
     payload   JSONB NOT NULL,
     seen_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_xdr TEXT;
 CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
 
 -- Covering indexes for the hot list queries: GrantsPage filters on sponsor,
@@ -443,18 +460,23 @@ func (s *Store) ReconcileInstitution(ctx context.Context, i Institution) error {
 }
 
 // RecordActivity writes an event to the audit feed, keyed by a hash of its
-// identity so replays are no-ops.
-func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contract, event string, payload any) error {
+// identity so replays are no-ops. The optional eventXDR preserves the raw
+// envelope so any decoding can be re-derived and audited later.
+func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contract, event string, payload any, eventXDR string) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
 	key := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%s|%s", ledger, txHash, contract, event, raw)))
+	var xdrVal *string
+	if eventXDR != "" {
+		xdrVal = &eventXDR
+	}
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO activity (event_key, ledger, tx_hash, contract, event, payload)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO activity (event_key, ledger, tx_hash, contract, event, payload, event_xdr)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (event_key) DO NOTHING`,
-		hex.EncodeToString(key[:]), ledger, txHash, contract, event, raw)
+		hex.EncodeToString(key[:]), ledger, txHash, contract, event, raw, xdrVal)
 	return err
 }
 
@@ -491,6 +513,17 @@ type Term struct {
 	ReleaseAfter int64  `json:"release_after"`
 }
 
+type TermDetail struct {
+	GrantID         int64  `json:"grant_id"`
+	TermIndex       int    `json:"term_index"`
+	Amount          int64  `json:"amount"`
+	Status          string `json:"status"`
+	AttestedAt      int64  `json:"attested_at"`
+	DisputeWindow   int64  `json:"dispute_window"`
+	ReleaseAfter    int64  `json:"release_after"`
+	ReleaseEligible bool   `json:"release_eligible"`
+}
+
 // DueTerm is one entry in the settlement queue: a grant whose current term is
 // releasable now. It carries just enough for a keeper to build a sweep call
 // (grant_id, the institution to pay) and for a dashboard to show what is ready.
@@ -510,6 +543,7 @@ type Activity struct {
 	Event    string          `json:"event"`
 	Payload  json.RawMessage `json:"payload"`
 	SeenAt   time.Time       `json:"seen_at"`
+	EventXDR *string         `json:"event_xdr,omitempty"`
 }
 
 type Stats struct {
@@ -640,6 +674,37 @@ func (s *Store) Terms(ctx context.Context, grantID int64) ([]Term, error) {
 	return out, nil
 }
 
+// TermDetail returns one term with its grant amount and whether it is currently
+// eligible for release under the indexed grant, institution, and dispute-window state.
+func (s *Store) TermDetail(ctx context.Context, grantID int64, termIndex int) (TermDetail, error) {
+	var detail TermDetail
+	err := s.pool.QueryRow(ctx, `
+		SELECT g.grant_id, $2, g.term_amount,
+		       COALESCE(t.status, 'pending'),
+		       COALESCE(t.attested_at, 0),
+		       COALESCE(t.release_after, 0),
+		       g.status = 'active'
+		         AND g.next_term = $2
+		         AND COALESCE(t.status = 'attested', false)
+		         AND COALESCE(t.release_after <= floor(extract(epoch FROM now()))::BIGINT, false)
+		         AND COALESCE(i.status = 'verified', false)
+		FROM grants g
+		LEFT JOIN terms t ON t.grant_id = g.grant_id AND t.term_index = $2
+		LEFT JOIN institutions i ON i.address = g.institution
+		WHERE g.grant_id = $1 AND $2 >= 0 AND $2 < g.terms_total`,
+		grantID, termIndex,
+	).Scan(
+		&detail.GrantID, &detail.TermIndex, &detail.Amount,
+		&detail.Status, &detail.AttestedAt, &detail.ReleaseAfter,
+		&detail.ReleaseEligible,
+	)
+	if err != nil {
+		return TermDetail{}, err
+	}
+	detail.DisputeWindow = detail.ReleaseAfter - detail.AttestedAt
+	return detail, nil
+}
+
 // DueTerms returns the settlement queue as of the unix timestamp `now`: each
 // active grant's current term that is attested, past its dispute window, and
 // whose institution is still verified. A suspended institution is excluded
@@ -682,7 +747,7 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT ledger, tx_hash, contract, event, payload, seen_at
+		SELECT ledger, tx_hash, contract, event, payload, seen_at, event_xdr
 		FROM activity ORDER BY ledger DESC, seen_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -691,7 +756,7 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 	var out []Activity
 	for rows.Next() {
 		var a Activity
-		if err := rows.Scan(&a.Ledger, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt); err != nil {
+		if err := rows.Scan(&a.Ledger, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt, &a.EventXDR); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

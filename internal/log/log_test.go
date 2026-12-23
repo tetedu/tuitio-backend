@@ -105,6 +105,62 @@ func TestNewSelectsJSON(t *testing.T) {
 	}
 }
 
+// TestParseLevelValues covers all recognised level strings.
+func TestParseLevelValues(t *testing.T) {
+	cases := []struct {
+		in   string
+		want slog.Level
+	}{
+		{"debug", slog.LevelDebug},
+		{"DEBUG", slog.LevelDebug},
+		{"info", slog.LevelInfo},
+		{"warn", slog.LevelWarn},
+		{"warning", slog.LevelWarn},
+		{"error", slog.LevelError},
+		{"", slog.LevelInfo},
+		{"unknown", slog.LevelInfo},
+	}
+	for _, tc := range cases {
+		if got := ParseLevel(tc.in); got != tc.want {
+			t.Errorf("ParseLevel(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestSetLevelChangesVerbosityAtRuntime asserts that SetLevel adjusts log
+// output without rebuilding the logger.
+func TestSetLevelChangesVerbosityAtRuntime(t *testing.T) {
+	old := Default()
+	defer SetDefault(old)
+	oldLevel := Level()
+	defer SetLevel(oldLevel)
+
+	var buf bytes.Buffer
+	origStderr := os.Stderr
+	r, w, _ := os.Pipe()
+	os.Stderr = w
+
+	SetLevel(slog.LevelInfo)
+	l := New("json")
+	SetDefault(l)
+
+	Default().Debug("should-not-appear")
+
+	SetLevel(slog.LevelDebug)
+	Default().Debug("should-appear")
+
+	w.Close()
+	os.Stderr = origStderr
+	io.Copy(&buf, r)
+
+	if strings.Contains(buf.String(), "should-not-appear") {
+		t.Fatal("debug line appeared at info level")
+	}
+	if !strings.Contains(buf.String(), "should-appear") {
+		t.Fatalf("debug line missing at debug level: %s", buf.String())
+	}
+}
+
 // TestNewRequestIDFormat asserts generated ids are 32 hex chars.
 func TestNewRequestIDFormat(t *testing.T) {
 	id := NewRequestID()

@@ -23,12 +23,47 @@ type ctxKey int
 
 const requestIDKey ctxKey = iota
 
+// ParseLevel maps a string to a slog.Level. Recognised values (case-insensitive):
+// debug, info, warn, error. Anything else defaults to info.
+func ParseLevel(s string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+// levelVar is the process-wide atomic level. slog.LevelVar is already safe for
+// concurrent use, so no extra synchronisation is needed. Changing it adjusts
+// verbosity without a restart: the service re-reads LOG_LEVEL on SIGHUP.
+var levelVar slog.LevelVar
+
+func init() {
+	levelVar.Set(ParseLevel(os.Getenv("LOG_LEVEL")))
+}
+
+// SetLevel changes the runtime log level atomically.
+func SetLevel(l slog.Level) {
+	levelVar.Set(l)
+}
+
+// Level returns the current runtime log level.
+func Level() slog.Level {
+	return levelVar.Level()
+}
+
 // New builds a *slog.Logger from a LOG_FORMAT value. "json" selects the JSON
 // handler; anything else (including empty) selects the human-readable text
 // handler. Every record is run through a handler that injects the request id
-// from the context.
+// from the context. The level is controlled by the process-wide levelVar so it
+// can be changed at runtime.
 func New(format string) *slog.Logger {
-	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
+	opts := &slog.HandlerOptions{Level: &levelVar}
 	var h slog.Handler
 	if strings.EqualFold(format, "json") {
 		h = slog.NewJSONHandler(os.Stderr, opts)
@@ -109,5 +144,8 @@ func LogConfig(ctx context.Context, c config.Config) {
 		"host", c.Host,
 		"allowed_origins", len(c.AllowedOrigins),
 		"database_url_set", c.DatabaseURL != "",
+		"db_max_conns", c.DBMaxConns,
+		"db_max_conn_lifetime_seconds", c.DBMaxConnLifetimeSeconds,
+		"log_level", levelVar.Level().String(),
 	)
 }

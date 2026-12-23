@@ -130,6 +130,21 @@ func openAPIPaths() map[string]any {
 				},
 			},
 		},
+		"/api/grants/{id}/terms/{index}": map[string]any{
+			"get": map[string]any{
+				"summary":     "Get one milestone term with release eligibility",
+				"operationId": "getTerm",
+				"parameters": []map[string]any{
+					pathParam("id", "Numeric grant id"),
+					pathParam("index", "Zero-based term index"),
+				},
+				"responses": map[string]any{
+					"200": responseRef("TermDetail"),
+					"400": errorResponse(),
+					"404": errorResponse(),
+				},
+			},
+		},
 		"/api/activity": map[string]any{
 			"get": map[string]any{
 				"summary":     "Recent indexed activity",
@@ -289,6 +304,19 @@ func openAPISchemas() map[string]any {
 			},
 		},
 		"Terms": arrayOf("Term"),
+		"TermDetail": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"grant_id":         integer(),
+				"term_index":       integer(),
+				"amount":           integer(),
+				"status":           str(),
+				"attested_at":      integer(),
+				"dispute_window":   integer(),
+				"release_after":    integer(),
+				"release_eligible": map[string]any{"type": "boolean"},
+			},
+		},
 		"Activity": map[string]any{
 			"type": "object",
 			"properties": map[string]any{

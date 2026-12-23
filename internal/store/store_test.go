@@ -84,6 +84,37 @@ func findGrant(t *testing.T, st *Store, id int64) Grant {
 	return g
 }
 
+func TestConnectWithPoolConfig(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := embeddedpostgres.DefaultConfig().Version(embeddedpostgres.V17).
+		RuntimePath(dir).
+		DataPath(dir + "/data").
+		Username("tuitio").Password("tuitio").Database("tuitio").
+		Port(9877).
+		Logger(io.Discard)
+	pg := embeddedpostgres.NewDatabase(cfg)
+	if err := pg.Start(); err != nil {
+		t.Fatalf("start embedded postgres: %v", err)
+	}
+	t.Cleanup(func() { _ = pg.Stop() })
+
+	st, err := Connect(context.Background(), "postgres://tuitio:tuitio@localhost:9877/tuitio?sslmode=disable", PoolConfig{
+		MaxConns:            2,
+		MaxConnLifetimeSecs: 60,
+	})
+	if err != nil {
+		t.Fatalf("connect with pool config: %v", err)
+	}
+	defer st.Close()
+
+	// Verify the store works.
+	_, err = st.Cursor(context.Background())
+	if err != nil {
+		t.Fatalf("cursor after pool-config connect: %v", err)
+	}
+}
+
 func TestApplyBuildsReadModel(t *testing.T) {
 	st := newTestStore(t)
 	applyFixture(t, st)
@@ -295,6 +326,41 @@ func TestIndexerStatusReportsProgressAndGaps(t *testing.T) {
 
 // The chain tip must never move backwards, so a stale reading cannot make a
 // healthy indexer look like it is lagging.
+func TestRecordActivityPersistsEventXDR(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	err := st.RecordActivity(ctx, 500, "txABC", "escrow", "term_attested", map[string]string{"k": "v"}, "AAAAAQ==")
+	if err != nil {
+		t.Fatalf("record activity with xdr: %v", err)
+	}
+	acts, err := st.Activity(ctx, 10)
+	if err != nil {
+		t.Fatalf("activity: %v", err)
+	}
+	if len(acts) != 1 {
+		t.Fatalf("expected 1 activity, got %d", len(acts))
+	}
+	if acts[0].EventXDR == nil || *acts[0].EventXDR != "AAAAAQ==" {
+		t.Errorf("event_xdr = %v, want AAAAAQ==", acts[0].EventXDR)
+	}
+
+	// Without XDR the column is null.
+	err = st.RecordActivity(ctx, 501, "txDEF", "escrow", "grant_created", map[string]string{"x": "y"}, "")
+	if err != nil {
+		t.Fatalf("record activity without xdr: %v", err)
+	}
+	acts, err = st.Activity(ctx, 10)
+	if err != nil {
+		t.Fatalf("activity: %v", err)
+	}
+	for _, a := range acts {
+		if a.Ledger == 501 && a.EventXDR != nil {
+			t.Errorf("expected nil event_xdr for ledger 501, got %q", *a.EventXDR)
+		}
+	}
+}
+
 func TestChainTipNeverRegresses(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()

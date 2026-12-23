@@ -22,6 +22,8 @@ type Config struct {
 	CacheMaxAge              int
 	ReadinessMaxStaleSeconds int // how stale the indexer may be and still report ready
 	DBConnectMaxWaitSeconds  int // how long to retry the initial DB connection on boot
+	DBMaxConns               int32
+	DBMaxConnLifetimeSeconds int
 }
 
 // Load reads configuration and fails fast on anything missing or malformed.
@@ -98,6 +100,18 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("DB_CONNECT_MAX_WAIT_SECONDS must be a non-negative integer (seconds)")
 	}
 	c.DBConnectMaxWaitSeconds = dbWait
+
+	dbMaxConns, err := strconv.Atoi(getenv("DB_MAX_CONNS", "4"))
+	if err != nil || dbMaxConns < 1 {
+		return c, fmt.Errorf("DB_MAX_CONNS must be a positive integer")
+	}
+	c.DBMaxConns = int32(dbMaxConns)
+
+	dbMaxLife, err := strconv.Atoi(getenv("DB_MAX_CONN_LIFETIME_SECONDS", "3600"))
+	if err != nil || dbMaxLife < 0 {
+		return c, fmt.Errorf("DB_MAX_CONN_LIFETIME_SECONDS must be a non-negative integer")
+	}
+	c.DBMaxConnLifetimeSeconds = dbMaxLife
 
 	return c, nil
 }

@@ -64,7 +64,7 @@ func seedPaginationData(t *testing.T, st *store.Store) {
 	}
 	for i := 0; i < 5; i++ {
 		r := rune('a' + i)
-		if err := st.RecordActivity(ctx, int64(300+i), "txA"+string(r), "registry", "institution_registered", map[string]any{"n": i}); err != nil {
+		if err := st.RecordActivity(ctx, int64(300+i), "txA"+string(r), "registry", "institution_registered", map[string]any{"n": i}, ""); err != nil {
 			t.Fatalf("seed activity %d: %v", i, err)
 		}
 	}
