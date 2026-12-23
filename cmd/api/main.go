@@ -101,14 +101,21 @@ func main() {
 	go ix.Run(ctx)
 	go monitorIndexUsage(ctx, st)
 
+	// Deliver queued subscription notifications to webhook subscribers. SSE
+	// notifications are delivered by GET /api/subscriptions/stream.
+	go notify.NewDispatcher(st).Run(ctx)
+
 	srv := &http.Server{
 		Addr: net.JoinHostPort(cfg.Host, cfg.Port),
-		Handler: api.New(st).
+		Handler: api.NewHandler(api.New(st).
 			SetActivityBroker(broker).
-			WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds)*time.Second).
-			RoutesWithCORS(cfg.AllowedOrigins, cfg.CacheMaxAge),
+			WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds)*time.Second),
+			cfg.AllowedOrigins, cfg.CacheMaxAge),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	// Dropping SSE clients here (rather than waiting for the shutdown timeout
+	// to kill their connections) lets them see a clean stream end.
+	srv.RegisterOnShutdown(broker.Close)
 
 	go func() {
 		slog.Default().Info("api listening", "port", cfg.Port)
