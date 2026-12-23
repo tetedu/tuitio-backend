@@ -108,6 +108,28 @@ TUITION_LIVE=1 REGISTRY_CONTRACT=… ESCROW_CONTRACT=… START_LEDGER=… \
   go test ./internal/indexer/ -run TestLiveIngestion   # full pipeline vs testnet
 ```
 
+### Soak and benchmark checks
+
+The nightly [memory soak workflow](.github/workflows/soak.yml) exercises the
+API with four concurrent clients for 30 minutes after a one-minute warmup. It
+samples retained Go heap, process RSS and goroutine count, and fails if their
+growth exceeds 64 MiB, 128 MiB or 50 goroutines respectively. To run a shorter
+local check, set `TUITIO_SOAK=1` and optionally override
+`TUITIO_SOAK_WARMUP` and `TUITIO_SOAK_DURATION` (Go duration strings):
+
+```bash
+TUITIO_SOAK=1 TUITIO_SOAK_WARMUP=10s TUITIO_SOAK_DURATION=2m \
+  go test ./internal/api -run '^TestMemorySoak$' -count=1 -v
+```
+
+Pull requests also run the event decode, cursor encoding and filtered grants
+query benchmarks ten times. `benchstat` compares their latency against
+[`benchmarks/baseline.txt`](benchmarks/baseline.txt); CI fails when a benchmark
+is more than 10% slower with statistical significance (`p < 0.05`). Refresh
+the baseline intentionally by running the same benchmark command as the
+`Run benchmarks` step in [CI](.github/workflows/ci.yml) and reviewing the
+result before replacing the baseline file.
+
 ## Reconciliation
 
 The indexer builds its view from events alone, which is correct only if it sees
