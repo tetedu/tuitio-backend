@@ -82,6 +82,7 @@ func (s *Server) routes() []route {
 		{"GET", "/api/grants/due", s.dueTerms},
 		{"GET", "/api/grants/{id}", s.grant},
 		{"GET", "/api/grants/{id}/terms", s.terms},
+		{"GET", "/api/grants/{id}/terms/{index}", s.term},
 		{"GET", "/api/activity", s.activity},
 		{"GET", "/api/activity/stream", s.activityStream},
 		{"GET", "/api/stats", s.stats},
@@ -128,6 +129,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/grants/due?as_of=&limit=",
 			"GET /api/grants/{id}",
 			"GET /api/grants/{id}/terms",
+			"GET /api/grants/{id}/terms/{index}",
 			"GET /api/activity?limit=&cursor=",
 			"GET /api/activity/stream",
 			"GET /api/stats",
@@ -321,6 +323,28 @@ func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) term(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if err != nil || index < 0 {
+		writeError(w, http.StatusBadRequest, "term index must be a non-negative integer")
+		return
+	}
+	detail, err := s.store.TermDetail(r.Context(), id, index)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "term not found")
+		return
+	}
+	if err != nil {
+		writeInternal(w, r, "get term", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
 }
 
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
