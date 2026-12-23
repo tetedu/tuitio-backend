@@ -513,6 +513,17 @@ type Term struct {
 	ReleaseAfter int64  `json:"release_after"`
 }
 
+type TermDetail struct {
+	GrantID         int64  `json:"grant_id"`
+	TermIndex       int    `json:"term_index"`
+	Amount          int64  `json:"amount"`
+	Status          string `json:"status"`
+	AttestedAt      int64  `json:"attested_at"`
+	DisputeWindow   int64  `json:"dispute_window"`
+	ReleaseAfter    int64  `json:"release_after"`
+	ReleaseEligible bool   `json:"release_eligible"`
+}
+
 // DueTerm is one entry in the settlement queue: a grant whose current term is
 // releasable now. It carries just enough for a keeper to build a sweep call
 // (grant_id, the institution to pay) and for a dashboard to show what is ready.
@@ -661,6 +672,37 @@ func (s *Store) Terms(ctx context.Context, grantID int64) ([]Term, error) {
 		}
 	}
 	return out, nil
+}
+
+// TermDetail returns one term with its grant amount and whether it is currently
+// eligible for release under the indexed grant, institution, and dispute-window state.
+func (s *Store) TermDetail(ctx context.Context, grantID int64, termIndex int) (TermDetail, error) {
+	var detail TermDetail
+	err := s.pool.QueryRow(ctx, `
+		SELECT g.grant_id, $2, g.term_amount,
+		       COALESCE(t.status, 'pending'),
+		       COALESCE(t.attested_at, 0),
+		       COALESCE(t.release_after, 0),
+		       g.status = 'active'
+		         AND g.next_term = $2
+		         AND COALESCE(t.status = 'attested', false)
+		         AND COALESCE(t.release_after <= floor(extract(epoch FROM now()))::BIGINT, false)
+		         AND COALESCE(i.status = 'verified', false)
+		FROM grants g
+		LEFT JOIN terms t ON t.grant_id = g.grant_id AND t.term_index = $2
+		LEFT JOIN institutions i ON i.address = g.institution
+		WHERE g.grant_id = $1 AND $2 >= 0 AND $2 < g.terms_total`,
+		grantID, termIndex,
+	).Scan(
+		&detail.GrantID, &detail.TermIndex, &detail.Amount,
+		&detail.Status, &detail.AttestedAt, &detail.ReleaseAfter,
+		&detail.ReleaseEligible,
+	)
+	if err != nil {
+		return TermDetail{}, err
+	}
+	detail.DisputeWindow = detail.ReleaseAfter - detail.AttestedAt
+	return detail, nil
 }
 
 // DueTerms returns the settlement queue as of the unix timestamp `now`: each

@@ -48,6 +48,12 @@ func (m *corsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // for everything inside it. maxAge is optional; when omitted the default of
 // defaultCacheMaxAge seconds applies.
 func (s *Server) RoutesWithCORS(origins []string, maxAge ...int) http.Handler {
+	return NewHandler(s, origins, maxAge...)
+}
+
+// NewHandler assembles the HTTP handler stack used by the API commands.
+// maxAge is optional; when omitted the default of defaultCacheMaxAge applies.
+func NewHandler(s *Server, origins []string, maxAge ...int) http.Handler {
 	age := defaultCacheMaxAge
 	if len(maxAge) > 0 {
 		age = maxAge[0]

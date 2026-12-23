@@ -79,7 +79,7 @@ func main() {
 	host := getenv("HOST", "0.0.0.0")
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(host, apiPort),
-		Handler:           api.New(st).RoutesWithCORS(origins),
+		Handler:           api.NewHandler(api.New(st), origins),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
