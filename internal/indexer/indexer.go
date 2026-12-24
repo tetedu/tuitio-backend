@@ -311,9 +311,19 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		if err != nil || decoded == nil {
 			continue
 		}
+		var ledgerClosedAt time.Time
+		if ev.LedgerClosedAt != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, ev.LedgerClosedAt)
+			if err != nil {
+				slog.Default().WarnContext(ctx, "indexer invalid ledger close time",
+					"ledger", ev.Ledger, "event_id", ev.ID, "value", ev.LedgerClosedAt, "error", err)
+			} else {
+				ledgerClosedAt = parsed
+			}
+		}
 		// GrantCreated arrives without a timestamp; use the attested-free
 		// fields as-is. The activity row keeps the raw payload.
-		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded, ev.Value); err != nil {
+		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.ID, ev.TxHash, ev.ContractID, name, decoded, ev.Value, ledgerClosedAt); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
 		}

@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,14 +29,42 @@ const defaultReadyMaxStale = 120 * time.Second
 const defaultStatsCacheTTL = 2 * time.Second
 
 type Server struct {
-	store         *store.Store
-	broker        *activity.Broker
-	readyMaxStale time.Duration
-	statsCacheTTL time.Duration
+	store          apiStore
+	broker         *activity.Broker
+	readyMaxStale  time.Duration
+	statsCacheTTL  time.Duration
+	requestTimeout time.Duration
+}
+
+type apiStore interface {
+	InstitutionsPage(context.Context, string, int) ([]store.Institution, string, error)
+	Institution(context.Context, string) (store.Institution, error)
+	InstitutionStats(context.Context, string) (store.InstitutionStats, error)
+	GrantsPage(context.Context, string, string, string, string, int) ([]store.Grant, string, error)
+	DueTerms(context.Context, int64, int) ([]store.DueTerm, error)
+	Grant(context.Context, int64) (store.Grant, error)
+	Terms(context.Context, int64) ([]store.Term, error)
+	GrantActivity(context.Context, int64) ([]store.Activity, error)
+	ActivityPage(context.Context, string, int) ([]store.Activity, string, error)
+	CachedStats(context.Context, time.Duration) (store.Stats, error)
+	Stats(context.Context) (store.Stats, error)
+	IndexerStatus(context.Context) (store.IndexerStatus, error)
 }
 
 func New(st *store.Store) *Server {
-	return &Server{store: st, readyMaxStale: defaultReadyMaxStale, statsCacheTTL: defaultStatsCacheTTL}
+	if st == nil {
+		return newServer(nil)
+	}
+	return newServer(st)
+}
+
+func newServer(st apiStore) *Server {
+	return &Server{
+		store:          st,
+		readyMaxStale:  defaultReadyMaxStale,
+		statsCacheTTL:  defaultStatsCacheTTL,
+		requestTimeout: defaultRequestTimeout,
+	}
 }
 
 // WithStatsCacheTTL sets how long GET /api/stats may serve a cached aggregate
@@ -50,6 +79,16 @@ func (s *Server) WithStatsCacheTTL(d time.Duration) *Server {
 func (s *Server) WithReadinessMaxStale(d time.Duration) *Server {
 	if d > 0 {
 		s.readyMaxStale = d
+	}
+	return s
+}
+
+// WithRequestTimeout sets the maximum time API handlers may spend on a
+// request. A non-positive value keeps the default. The activity stream is
+// exempt because it is intentionally long-lived.
+func (s *Server) WithRequestTimeout(d time.Duration) *Server {
+	if d > 0 {
+		s.requestTimeout = d
 	}
 	return s
 }
@@ -82,6 +121,7 @@ func (s *Server) routes() []route {
 		{"GET", "/api/grants/due", s.dueTerms},
 		{"GET", "/api/grants/{id}", s.grant},
 		{"GET", "/api/grants/{id}/terms", s.terms},
+		{"GET", "/api/grants/{id}/lifecycle", s.grantLifecycle},
 		{"GET", "/api/activity", s.activity},
 		{"GET", "/api/activity/stream", s.activityStream},
 		{"GET", "/api/stats", s.stats},
@@ -104,12 +144,6 @@ func (s *Server) routesMux() *http.ServeMux {
 	return mux
 }
 
-// Routes returns the instrumented API route table. Every request is timed and
-// the Prometheus scrape endpoint at /metrics is served alongside the API.
-func (s *Server) Routes() http.Handler {
-	return metrics.MetricsMiddleware(s.routesMux())
-}
-
 // index describes the service at the root path. This API is headless, so
 // without it the root returns a bare "404 page not found", which reads as a
 // broken deployment to anyone opening the URL directly.
@@ -128,6 +162,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/grants/due?as_of=&limit=",
 			"GET /api/grants/{id}",
 			"GET /api/grants/{id}/terms",
+			"GET /api/grants/{id}/lifecycle",
 			"GET /api/activity?limit=&cursor=",
 			"GET /api/activity/stream",
 			"GET /api/stats",
@@ -323,6 +358,31 @@ func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+func (s *Server) grantLifecycle(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	if _, err := s.store.Grant(r.Context(), id); errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "grant not found")
+		return
+	} else if err != nil {
+		writeInternal(w, r, "get grant for lifecycle", err)
+		return
+	}
+	events, err := s.store.GrantActivity(r.Context(), id)
+	if err != nil {
+		writeInternal(w, r, "grant lifecycle", err)
+		return
+	}
+	transitions, err := buildGrantLifecycle(events)
+	if err != nil {
+		writeInternal(w, r, "build grant lifecycle", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, grantLifecycleResponse{GrantID: id, Transitions: transitions})
+}
+
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 	limit, cursor, ok := s.pageParams(w, r)
 	if !ok {
@@ -354,6 +414,11 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil &&
+		!errors.Is(err, http.ErrNotSupported) {
+		writeInternal(w, r, "disable stream write deadline", err)
 		return
 	}
 	ch, cancel := s.broker.Subscribe()
@@ -487,5 +552,9 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 
 func writeInternal(w http.ResponseWriter, r *http.Request, op string, err error) {
 	slog.Default().ErrorContext(r.Context(), op, "error", err)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		writeError(w, http.StatusGatewayTimeout, "request timed out")
+		return
+	}
 	writeError(w, http.StatusInternalServerError, "internal error")
 }

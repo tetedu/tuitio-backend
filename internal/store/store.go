@@ -161,16 +161,22 @@ CREATE TABLE IF NOT EXISTS terms (
 );
 
 CREATE TABLE IF NOT EXISTS activity (
-    event_key TEXT PRIMARY KEY,
-    ledger    BIGINT NOT NULL,
-    tx_hash   TEXT NOT NULL,
-    contract  TEXT NOT NULL,
-    event     TEXT NOT NULL,
-    payload   JSONB NOT NULL,
-    seen_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    event_key        TEXT PRIMARY KEY,
+    event_id         TEXT NOT NULL DEFAULT '',
+    ledger           BIGINT NOT NULL,
+    ledger_closed_at TIMESTAMPTZ,
+    tx_hash          TEXT NOT NULL,
+    contract         TEXT NOT NULL,
+    event            TEXT NOT NULL,
+    payload          JSONB NOT NULL,
+    seen_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_xdr TEXT;
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS ledger_closed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
+CREATE INDEX IF NOT EXISTS activity_grant_id_idx
+    ON activity ((payload->>'GrantID'), ledger, event_id);
 
 -- Covering indexes for the hot list queries: GrantsPage filters on sponsor,
 -- institution and status (singly or combined) and always orders by grant_id
@@ -462,7 +468,7 @@ func (s *Store) ReconcileInstitution(ctx context.Context, i Institution) error {
 // RecordActivity writes an event to the audit feed, keyed by a hash of its
 // identity so replays are no-ops. The optional eventXDR preserves the raw
 // envelope so any decoding can be re-derived and audited later.
-func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contract, event string, payload any, eventXDR string) error {
+func (s *Store) RecordActivity(ctx context.Context, ledger int64, eventID, txHash, contract, event string, payload any, eventXDR string, ledgerClosedAt time.Time) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -472,11 +478,17 @@ func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contra
 	if eventXDR != "" {
 		xdrVal = &eventXDR
 	}
+	var closedAtVal *time.Time
+	if !ledgerClosedAt.IsZero() {
+		closedAtVal = &ledgerClosedAt
+	}
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO activity (event_key, ledger, tx_hash, contract, event, payload, event_xdr)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (event_key) DO NOTHING`,
-		hex.EncodeToString(key[:]), ledger, txHash, contract, event, raw, xdrVal)
+		INSERT INTO activity (event_key, event_id, ledger, ledger_closed_at, tx_hash, contract, event, payload, event_xdr)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT (event_key) DO UPDATE SET
+			event_id = CASE WHEN activity.event_id = '' THEN EXCLUDED.event_id ELSE activity.event_id END,
+			ledger_closed_at = COALESCE(activity.ledger_closed_at, EXCLUDED.ledger_closed_at)`,
+		hex.EncodeToString(key[:]), eventID, ledger, closedAtVal, txHash, contract, event, raw, xdrVal)
 	return err
 }
 
@@ -526,13 +538,15 @@ type DueTerm struct {
 }
 
 type Activity struct {
-	Ledger   int64           `json:"ledger"`
-	TxHash   string          `json:"tx_hash"`
-	Contract string          `json:"contract"`
-	Event    string          `json:"event"`
-	Payload  json.RawMessage `json:"payload"`
-	SeenAt   time.Time       `json:"seen_at"`
-	EventXDR *string         `json:"event_xdr,omitempty"`
+	EventID        string          `json:"event_id,omitempty"`
+	Ledger         int64           `json:"ledger"`
+	LedgerClosedAt *time.Time      `json:"ledger_closed_at,omitempty"`
+	TxHash         string          `json:"tx_hash"`
+	Contract       string          `json:"contract"`
+	Event          string          `json:"event"`
+	Payload        json.RawMessage `json:"payload"`
+	SeenAt         time.Time       `json:"seen_at"`
+	EventXDR       *string         `json:"event_xdr,omitempty"`
 }
 
 type Stats struct {
@@ -705,7 +719,7 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT ledger, tx_hash, contract, event, payload, seen_at, event_xdr
+		SELECT event_id, ledger, ledger_closed_at, tx_hash, contract, event, payload, seen_at, event_xdr
 		FROM activity ORDER BY ledger DESC, seen_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -714,7 +728,32 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 	var out []Activity
 	for rows.Next() {
 		var a Activity
-		if err := rows.Scan(&a.Ledger, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt, &a.EventXDR); err != nil {
+		if err := rows.Scan(&a.EventID, &a.Ledger, &a.LedgerClosedAt, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt, &a.EventXDR); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GrantActivity returns the audit events associated with one grant in chain
+// order. Older rows may not have event IDs or ledger close times; seen_at is
+// retained so callers can still display those observations.
+func (s *Store) GrantActivity(ctx context.Context, grantID int64) ([]Activity, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT event_id, ledger, ledger_closed_at, tx_hash, contract, event, payload, seen_at
+		FROM activity
+		WHERE payload->>'GrantID' = $1
+		ORDER BY ledger ASC, event_id ASC, seen_at ASC`,
+		fmt.Sprint(grantID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Activity
+	for rows.Next() {
+		var a Activity
+		if err := rows.Scan(&a.EventID, &a.Ledger, &a.LedgerClosedAt, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

@@ -39,6 +39,7 @@ them into a Postgres read model the frontend can query.
 | `GET /api/grants/due?as_of=&limit=` | settlement queue: each active grant's current term that is attested, past its dispute window, and whose institution is still verified — mirrors the contract's `settleable` view from the read model. `as_of` (unix seconds, default now) lets you preview later; the response echoes it |
 | `GET /api/grants/{id}` | one grant with escrowed amount |
 | `GET /api/grants/{id}/terms` | every term, defaulting to `pending` like the contract |
+| `GET /api/grants/{id}/lifecycle` | grant and term state transitions, actors, timestamps, and time between transitions |
 | `GET /api/activity?limit=&cursor=` | raw event audit feed, keyset-paginated on `(ledger, seen_at)` |
 | `GET /api/activity/stream` | Server-Sent Events stream of live activity (text/event-stream) |
 | `GET /api/stats` | protocol counters |
@@ -132,6 +133,18 @@ which is the recovery path when history has aged out of the RPC entirely.
 
 Check `GET /api/indexer` for whether a gap was skipped and when the last
 reconciliation ran.
+
+## Architecture
+
+For the RPC polling, cursor and retention-gap behavior, reconciliation flow,
+Postgres read model, API boundaries, and embedded-Postgres tests, see
+[docs/architecture.md](docs/architecture.md).
+
+The API applies a 15-second request deadline and a 1 MiB request-body cap.
+The HTTP server uses a 5-second header-read timeout, 15-second total read
+timeout, 30-second write timeout, and 60-second idle timeout. The activity SSE
+route clears the write deadline and is exempt from the API request deadline so
+connected clients can continue receiving events.
 
 ## Configuration
 

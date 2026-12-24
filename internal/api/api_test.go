@@ -26,6 +26,7 @@ func TestRoutesAreWired(t *testing.T) {
 		"/healthz", "/readyz", "/api/institutions", "/api/institutions/GTEST",
 		"/api/institutions/GTEST/stats",
 		"/api/grants", "/api/grants/due", "/api/grants/0", "/api/grants/0/terms",
+		"/api/grants/0/lifecycle",
 		"/api/activity", "/api/activity/stream", "/api/stats",
 	}
 	for _, p := range paths {
@@ -286,7 +287,7 @@ func TestReadyzReflectsIndexerProgress(t *testing.T) {
 	}
 
 	// A recorded poll stamps updated_at = now(), so the probe flips to ready.
-	if err := srv.store.RecordProgress(context.Background(), 105, 105); err != nil {
+	if err := srv.store.(*store.Store).RecordProgress(context.Background(), 105, 105); err != nil {
 		t.Fatalf("record progress: %v", err)
 	}
 	rec = httptest.NewRecorder()

@@ -55,7 +55,10 @@ func openAPIPaths() map[string]any {
 			"get": map[string]any{
 				"summary":     "List all registered institutions",
 				"operationId": "listInstitutions",
-				"responses":   map[string]any{"200": responseRef("Institutions")},
+				"responses": map[string]any{
+					"200": responseRef("Institutions"),
+					"504": errorResponse(),
+				},
 			},
 		},
 		"/api/institutions/{address}": map[string]any{
@@ -66,6 +69,7 @@ func openAPIPaths() map[string]any {
 				"responses": map[string]any{
 					"200": responseRef("Institution"),
 					"404": errorResponse(),
+					"504": errorResponse(),
 				},
 			},
 		},
@@ -77,6 +81,7 @@ func openAPIPaths() map[string]any {
 				"responses": map[string]any{
 					"200": responseRef("InstitutionStats"),
 					"404": errorResponse(),
+					"504": errorResponse(),
 				},
 			},
 		},
@@ -89,7 +94,10 @@ func openAPIPaths() map[string]any {
 					queryParam("institution", "Filter by institution Stellar address"),
 					queryParam("status", "Filter by grant status (e.g. active)"),
 				},
-				"responses": map[string]any{"200": responseRef("Grants")},
+				"responses": map[string]any{
+					"200": responseRef("Grants"),
+					"504": errorResponse(),
+				},
 			},
 		},
 		"/api/grants/due": map[string]any{
@@ -103,6 +111,7 @@ func openAPIPaths() map[string]any {
 				"responses": map[string]any{
 					"200": responseRef("DueTerms"),
 					"400": errorResponse(),
+					"504": errorResponse(),
 				},
 			},
 		},
@@ -115,6 +124,7 @@ func openAPIPaths() map[string]any {
 					"200": responseRef("Grant"),
 					"400": errorResponse(),
 					"404": errorResponse(),
+					"504": errorResponse(),
 				},
 			},
 		},
@@ -127,6 +137,20 @@ func openAPIPaths() map[string]any {
 					"200": responseRef("Terms"),
 					"400": errorResponse(),
 					"404": errorResponse(),
+					"504": errorResponse(),
+				},
+			},
+		},
+		"/api/grants/{id}/lifecycle": map[string]any{
+			"get": map[string]any{
+				"summary":     "Grant and term state transitions in chain order",
+				"operationId": "getGrantLifecycle",
+				"parameters":  []map[string]any{pathParam("id", "Numeric grant id")},
+				"responses": map[string]any{
+					"200": responseRef("GrantLifecycle"),
+					"400": errorResponse(),
+					"404": errorResponse(),
+					"504": errorResponse(),
 				},
 			},
 		},
@@ -135,7 +159,10 @@ func openAPIPaths() map[string]any {
 				"summary":     "Recent indexed activity",
 				"operationId": "listActivity",
 				"parameters":  []map[string]any{queryParam("limit", "Maximum number of events to return (default 50)")},
-				"responses":   map[string]any{"200": responseRef("ActivityList")},
+				"responses": map[string]any{
+					"200": responseRef("ActivityList"),
+					"504": errorResponse(),
+				},
 			},
 		},
 		"/api/activity/stream": map[string]any{
@@ -159,14 +186,20 @@ func openAPIPaths() map[string]any {
 			"get": map[string]any{
 				"summary":     "Aggregate counts across the read model",
 				"operationId": "getStats",
-				"responses":   map[string]any{"200": responseRef("Stats")},
+				"responses": map[string]any{
+					"200": responseRef("Stats"),
+					"504": errorResponse(),
+				},
 			},
 		},
 		"/api/indexer": map[string]any{
 			"get": map[string]any{
 				"summary":     "Indexer progress and skipped-history report",
 				"operationId": "getIndexerStatus",
-				"responses":   map[string]any{"200": responseRef("IndexerStatus")},
+				"responses": map[string]any{
+					"200": responseRef("IndexerStatus"),
+					"504": errorResponse(),
+				},
 			},
 		},
 		"/openapi.json": map[string]any{
@@ -289,15 +322,40 @@ func openAPISchemas() map[string]any {
 			},
 		},
 		"Terms": arrayOf("Term"),
+		"GrantLifecycleTransition": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"entity":           str(),
+				"term_index":       nullable("integer", ""),
+				"from_state":       nullable("string", ""),
+				"to_state":         str(),
+				"timestamp":        map[string]any{"type": "string", "format": "date-time"},
+				"timestamp_source": str(),
+				"actor":            nullable("string", ""),
+				"duration_seconds": nullable("integer", ""),
+				"ledger":           integer(),
+				"event":            str(),
+				"tx_hash":          str(),
+			},
+		},
+		"GrantLifecycle": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"grant_id":    integer(),
+				"transitions": arrayOf("GrantLifecycleTransition"),
+			},
+		},
 		"Activity": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"ledger":   integer(),
-				"tx_hash":  str(),
-				"contract": str(),
-				"event":    str(),
-				"payload":  map[string]any{},
-				"seen_at":  map[string]any{"type": "string", "format": "date-time"},
+				"event_id":         str(),
+				"ledger":           integer(),
+				"ledger_closed_at": nullable("string", "date-time"),
+				"tx_hash":          str(),
+				"contract":         str(),
+				"event":            str(),
+				"payload":          map[string]any{},
+				"seen_at":          map[string]any{"type": "string", "format": "date-time"},
 			},
 		},
 		"ActivityList": arrayOf("Activity"),

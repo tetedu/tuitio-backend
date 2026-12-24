@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 )
@@ -330,7 +331,8 @@ func TestRecordActivityPersistsEventXDR(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
 
-	err := st.RecordActivity(ctx, 500, "txABC", "escrow", "term_attested", map[string]string{"k": "v"}, "AAAAAQ==")
+	closedAt := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+	err := st.RecordActivity(ctx, 500, "evt-500", "txABC", "escrow", "term_attested", map[string]string{"k": "v"}, "AAAAAQ==", closedAt)
 	if err != nil {
 		t.Fatalf("record activity with xdr: %v", err)
 	}
@@ -344,9 +346,12 @@ func TestRecordActivityPersistsEventXDR(t *testing.T) {
 	if acts[0].EventXDR == nil || *acts[0].EventXDR != "AAAAAQ==" {
 		t.Errorf("event_xdr = %v, want AAAAAQ==", acts[0].EventXDR)
 	}
+	if acts[0].EventID != "evt-500" || acts[0].LedgerClosedAt == nil || !acts[0].LedgerClosedAt.Equal(closedAt) {
+		t.Errorf("activity event metadata = id:%q closed_at:%v", acts[0].EventID, acts[0].LedgerClosedAt)
+	}
 
 	// Without XDR the column is null.
-	err = st.RecordActivity(ctx, 501, "txDEF", "escrow", "grant_created", map[string]string{"x": "y"}, "")
+	err = st.RecordActivity(ctx, 501, "evt-501", "txDEF", "escrow", "grant_created", map[string]string{"x": "y"}, "", time.Time{})
 	if err != nil {
 		t.Fatalf("record activity without xdr: %v", err)
 	}
