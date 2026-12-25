@@ -2,10 +2,12 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +16,9 @@ import (
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 	"github.com/tetedu/tuitio-backend/internal/activity"
+	"github.com/tetedu/tuitio-backend/internal/log"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/testfixtures"
 )
 
 // TestRoutesAreWired verifies every advertised route resolves to a handler
@@ -27,6 +31,7 @@ func TestRoutesAreWired(t *testing.T) {
 		"/api/institutions/GTEST/stats",
 		"/api/institutions/GTEST/grants",
 		"/api/grants", "/api/grants/due", "/api/grants/0", "/api/grants/0/terms",
+		"/api/grants/0/lifecycle",
 		"/api/activity", "/api/activity/stream", "/api/stats",
 	}
 	for _, p := range paths {
@@ -82,9 +87,8 @@ func TestKnownQueryParamsAccepted(t *testing.T) {
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
 	dir := t.TempDir()
-	// One port per test file, because `go test ./...` runs packages in
-	// parallel: 9876 store, 9877 indexer/live, 9878-9879 indexer/recovery,
-	// 9881 reconcile, 9882 here.
+	// Each package uses a separate embedded-Postgres port so package tests can
+	// run concurrently locally and in separate CI jobs.
 	cfg := embeddedpostgres.DefaultConfig().
 		RuntimePath(dir).
 		DataPath(dir + "/data").
@@ -102,29 +106,10 @@ func newTestServer(t *testing.T) *Server {
 		t.Fatalf("connect: %v", err)
 	}
 
-	events := []store.Applied{
-		{Event: "institution_registered", Ledger: 100, TxHash: "tx1", Contract: "registry", Decoded: store.UpsertInstitution{
-			Address: "GSCHOOL", Payout: "GSCHOOL", Name: "Kigali Technical College", Country: "RW", Status: "verified", RegisteredAt: 1000,
-		}},
-		{Event: "grant_created", Ledger: 102, TxHash: "tx3", Contract: "escrow", Decoded: store.UpsertGrant{
-			GrantID: 0, Sponsor: "GSPONSOR", Beneficiary: "GSTUDENT", Institution: "GSCHOOL",
-			Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 3, CreatedAt: 2000,
-		}},
-		{Event: "grant_created", Ledger: 103, TxHash: "tx4", Contract: "escrow", Decoded: store.UpsertGrant{
-			GrantID: 1, Sponsor: "GSPONSOR", Beneficiary: "GSTUDENT", Institution: "GSCHOOL",
-			Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 2, CreatedAt: 2100,
-		}},
-		{Event: "term_attested", Ledger: 104, TxHash: "tx5", Contract: "escrow", Decoded: store.UpsertTerm{
-			GrantID: 0, TermIndex: 0, Status: "released", AttestedAt: 3000, ReleaseAfter: 3600,
-		}},
-		{Event: "term_attested", Ledger: 105, TxHash: "tx6", Contract: "escrow", Decoded: store.UpsertTerm{
-			GrantID: 1, TermIndex: 0, Status: "disputed", AttestedAt: 3100, ReleaseAfter: 3700,
-		}},
+	if err := testfixtures.Seed(context.Background(), st, testfixtures.Basic()); err != nil {
+		t.Fatalf("seed fixture: %v", err)
 	}
-	if err := st.Apply(context.Background(), events, 105); err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	return New(st)
+	return New(st).WithoutAuth()
 }
 
 // TestInstitutionGrantsHandler verifies the resource-shaped listing returns
@@ -275,19 +260,12 @@ func TestDueTermsHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	events := []store.Applied{
-		{Event: "institution_registered", Ledger: 1, TxHash: "i1", Contract: "registry", Decoded: store.UpsertInstitution{
-			Address: "GSCHOOL", Payout: "GSCHOOL", Name: "Kigali Technical College", Country: "RW", Status: "verified", RegisteredAt: 10,
-		}},
-		{Event: "grant_created", Ledger: 2, TxHash: "g0", Contract: "escrow", Decoded: store.UpsertGrant{
-			GrantID: 0, Sponsor: "GSP", Beneficiary: "GST", Institution: "GSCHOOL", Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 3, CreatedAt: 100,
-		}},
-		{Event: "term_attested", Ledger: 3, TxHash: "t0", Contract: "escrow", Decoded: store.UpsertTerm{
-			GrantID: 0, TermIndex: 0, Status: "attested", AttestedAt: 200, ReleaseAfter: 1000,
-		}},
-	}
-	if err := st.Apply(context.Background(), events, 3); err != nil {
-		t.Fatalf("apply: %v", err)
+	fixture := testfixtures.DueTerms()
+	fixture.Institutions = fixture.Institutions[:1]
+	fixture.Grants = fixture.Grants[:1]
+	fixture.Terms = fixture.Terms[:1]
+	if err := testfixtures.Seed(context.Background(), st, fixture); err != nil {
+		t.Fatalf("seed due-terms fixture: %v", err)
 	}
 	mux := New(st).Routes()
 
@@ -416,7 +394,7 @@ func TestReadyzReflectsIndexerProgress(t *testing.T) {
 	}
 
 	// A recorded poll stamps updated_at = now(), so the probe flips to ready.
-	if err := srv.store.RecordProgress(context.Background(), 105, 105); err != nil {
+	if err := srv.store.(*store.Store).RecordProgress(context.Background(), 105, 105); err != nil {
 		t.Fatalf("record progress: %v", err)
 	}
 	rec = httptest.NewRecorder()
@@ -444,7 +422,7 @@ func TestGrantIDValidation(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("id %q: expected 400, got %d", id, rec.Code)
 		}
-		var body map[string]string
+		var body map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Errorf("id %q: body not json: %v", id, err)
 		}
@@ -574,6 +552,11 @@ func TestActivityStreamDeliversEvent(t *testing.T) {
 // and never returned, so the live endpoint hung and sent nothing even though
 // the bare-mux test passed.
 func TestActivityStreamThroughFullChain(t *testing.T) {
+	oldLogger := log.Default()
+	defer log.SetDefault(oldLogger)
+	var logs bytes.Buffer
+	log.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
 	broker := activity.NewBroker(16)
 	srv := &Server{store: nil, broker: broker}
 	ts := httptest.NewServer(srv.RoutesWithCORS(nil))
@@ -586,6 +569,7 @@ func TestActivityStreamThroughFullChain(t *testing.T) {
 	ctx, cancel := context.WithCancel(req.Context())
 	defer cancel()
 	req = req.WithContext(ctx)
+	req.Header.Set("X-Request-Id", "trace-activity-9")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -622,6 +606,18 @@ func TestActivityStreamThroughFullChain(t *testing.T) {
 	}
 	if !strings.Contains(got, "TermAttested") {
 		t.Errorf("event missing TermAttested: %q", got)
+	}
+	if got := resp.Header.Get("X-Request-Id"); got != "trace-activity-9" {
+		t.Errorf("response request id = %q, want trace-activity-9", got)
+	}
+	for _, field := range []string{
+		`"request_id":"trace-activity-9"`,
+		`"tx_hash":"0xdef"`,
+		`"msg":"activity event streamed"`,
+	} {
+		if !bytes.Contains(logs.Bytes(), []byte(field)) {
+			t.Errorf("correlated activity log missing %s: %s", field, logs.String())
+		}
 	}
 }
 

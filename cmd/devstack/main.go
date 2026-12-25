@@ -81,8 +81,11 @@ func main() {
 	host := getenv("HOST", "0.0.0.0")
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(host, apiPort),
-		Handler:           api.NewHandler(api.New(st), origins),
+		Handler:           api.NewHandler(api.New(st).WithoutAuth(), origins),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	go func() {
 		slog.Default().Info("devstack api up", "port", apiPort, "postgres_port", defaultPort)

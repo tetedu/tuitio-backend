@@ -79,12 +79,13 @@ func TestUnsupportedAPIVersionReturns404(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", rec.Code)
 	}
-	var body map[string]string
+	var body map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("body not json: %v", err)
 	}
-	if !strings.Contains(body["error"], "v3") {
-		t.Errorf("error = %q, want it to name the unsupported version", body["error"])
+	msg, _ := body["error"].(string)
+	if !strings.Contains(msg, "v3") {
+		t.Errorf("error = %q, want it to name the unsupported version", msg)
 	}
 }
 

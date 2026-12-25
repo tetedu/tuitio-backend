@@ -32,6 +32,12 @@ func newCacheMiddleware(maxAge int, next http.Handler) *cacheMiddleware {
 // bodyRecorder captures the status and body so the body can be hashed for
 // the ETag before anything is committed to the client. Headers set by the
 // wrapped handler land on the real response through the embedded writer.
+//
+// It is deliberately NOT built on httpx.ResponseWriter and does not forward
+// Flush, Hijack or ReadFrom: buffering the whole body for hashing is the whole
+// point, and forwarding those would either flush partial data to the client
+// (defeating the ETag) or bypass the recorder. Streaming routes are passed
+// through untouched by cacheMiddleware above instead of reaching here.
 type bodyRecorder struct {
 	http.ResponseWriter
 	body   []byte

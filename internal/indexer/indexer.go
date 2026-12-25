@@ -107,6 +107,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 
 		events, latest, err := ix.rpc.Events(ctx, uint32(cursor+1), ix.contracts)
 		if err != nil {
+			metrics.RecordRPCError()
 			var re *rpc.RangeError
 			// The cursor has fallen outside the window of history the RPC
 			// retains — typically after the service was stopped for a while.
@@ -123,6 +124,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 				if err := ix.store.RecordGap(ctx, cursor, int64(re.Oldest)); err != nil {
 					slog.Default().ErrorContext(ctx, "indexer record gap", "error", err)
 				}
+				metrics.RecordRetentionGapRecovered()
 				// The gap is the exact moment a reconciliation pass is needed;
 				// surface it to a registered handler (e.g. to trigger one)
 				// without blocking the indexer loop.
@@ -174,6 +176,9 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 		if err := ix.store.Apply(ctx, applied, maxLedger); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer apply events", "ledger", maxLedger, "count", len(applied), "error", err)
 			return
+		}
+		for _, a := range applied {
+			metrics.RecordEventApplied(a.Event)
 		}
 		if err := ix.store.RecordProgress(ctx, maxLedger, int64(latest)); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record progress", "error", err)
@@ -312,12 +317,28 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		if err != nil || decoded == nil {
 			continue
 		}
+		var ledgerClosedAt time.Time
+		if ev.LedgerClosedAt != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, ev.LedgerClosedAt)
+			if err != nil {
+				slog.Default().WarnContext(ctx, "indexer invalid ledger close time",
+					"ledger", ev.Ledger, "event_id", ev.ID, "value", ev.LedgerClosedAt, "error", err)
+			} else {
+				ledgerClosedAt = parsed
+			}
+		}
 		// GrantCreated arrives without a timestamp; use the attested-free
 		// fields as-is. The activity row keeps the raw payload.
-		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded, ev.Value); err != nil {
+		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.ID, ev.TxHash, ev.ContractID, name, decoded, ev.Value, ledgerClosedAt); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
 		}
+		slog.Default().DebugContext(ctx, "indexer event recorded",
+			"ledger", ev.Ledger,
+			"tx_hash", ev.TxHash,
+			"contract", ev.ContractID,
+			"event", name,
+		)
 		if ix.broker != nil {
 			if raw, mErr := json.Marshal(decoded); mErr == nil {
 				ix.broker.Publish(activity.Event{

@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,14 +29,70 @@ const defaultReadyMaxStale = 120 * time.Second
 const defaultStatsCacheTTL = 2 * time.Second
 
 type Server struct {
-	store         *store.Store
-	broker        *activity.Broker
-	readyMaxStale time.Duration
-	statsCacheTTL time.Duration
+	store          apiStore
+	broker         *activity.Broker
+	auth           *authConfig
+	readyMaxStale  time.Duration
+	statsCacheTTL  time.Duration
+	requestTimeout time.Duration
 }
 
+type apiStore interface {
+	InstitutionsPage(context.Context, string, int) ([]store.Institution, string, error)
+	Institution(context.Context, string) (store.Institution, error)
+	InstitutionStats(context.Context, string) (store.InstitutionStats, error)
+	InstitutionReviews(context.Context, string) ([]store.Review, store.InstitutionRating, error)
+	SubmitReview(context.Context, string, string, int, string) (store.Review, error)
+	GrantsPage(context.Context, string, string, string, string, int) ([]store.Grant, string, error)
+	DueTerms(context.Context, int64, int) ([]store.DueTerm, error)
+	Grant(context.Context, int64) (store.Grant, error)
+	Terms(context.Context, int64) ([]store.Term, error)
+	TermDetail(context.Context, int64, int) (store.TermDetail, error)
+	GrantActivity(context.Context, int64) ([]store.Activity, error)
+	ActivityPage(context.Context, string, int) ([]store.Activity, string, error)
+	CachedStats(context.Context, time.Duration) (store.Stats, error)
+	Stats(context.Context) (store.Stats, error)
+	IndexerStatus(context.Context) (store.IndexerStatus, error)
+	Apply(context.Context, []store.Applied, int64) error
+	RecordProgress(context.Context, int64, int64) error
+	Close()
+	CreateSubscription(context.Context, store.Subscription) (store.Subscription, bool, error)
+	ListSubscriptions(context.Context, string) ([]store.Subscription, error)
+	DeleteSubscription(context.Context, int64) (bool, error)
+	PendingSSENotifications(context.Context, string, int64, int) ([]store.Notification, error)
+	MarkNotificationDelivered(context.Context, int64) error
+	NotificationPreferences(context.Context, string) (store.NotificationPreference, error)
+	CreateNotificationPreferences(context.Context, store.NotificationPreference) (store.NotificationPreference, error)
+	UpsertNotificationPreferences(context.Context, store.NotificationPreference) (store.NotificationPreference, error)
+	DeleteNotificationPreferences(context.Context, string) error
+	APIKeyValid(ctx context.Context, keyHash string) (bool, error)
+}
+
+// New returns a Server whose /api/* routes require credentials: an API key in
+// the store's api_keys table, or a JWT once WithAuth sets a JWKS endpoint. Use
+// WithoutAuth only for a deliberately public server.
 func New(st *store.Store) *Server {
-	return &Server{store: st, readyMaxStale: defaultReadyMaxStale, statsCacheTTL: defaultStatsCacheTTL}
+	var s *Server
+	if st == nil {
+		s = newServer(nil)
+	} else {
+		s = newServer(st)
+	}
+	cfg := AuthConfig{}
+	if st != nil {
+		cfg.APIKeys = st
+	}
+	s.auth = newAuthConfig(cfg)
+	return s
+}
+
+func newServer(st apiStore) *Server {
+	return &Server{
+		store:          st,
+		readyMaxStale:  defaultReadyMaxStale,
+		statsCacheTTL:  defaultStatsCacheTTL,
+		requestTimeout: defaultRequestTimeout,
+	}
 }
 
 // WithStatsCacheTTL sets how long GET /api/stats may serve a cached aggregate
@@ -50,6 +107,16 @@ func (s *Server) WithStatsCacheTTL(d time.Duration) *Server {
 func (s *Server) WithReadinessMaxStale(d time.Duration) *Server {
 	if d > 0 {
 		s.readyMaxStale = d
+	}
+	return s
+}
+
+// WithRequestTimeout sets the maximum time API handlers may spend on a
+// request. A non-positive value keeps the default. The activity stream is
+// exempt because it is intentionally long-lived.
+func (s *Server) WithRequestTimeout(d time.Duration) *Server {
+	if d > 0 {
+		s.requestTimeout = d
 	}
 	return s
 }
@@ -91,11 +158,15 @@ func (s *Server) apiRoutes() []route {
 		{"GET", "/institutions/{address}", s.institution},
 		{"GET", "/institutions/{address}/stats", s.institutionStats},
 		{"GET", "/institutions/{address}/grants", s.institutionGrants},
+		{"GET", "/institutions/{address}/reviews", s.institutionReviews},
+		{"POST", "/institutions/{address}/reviews", s.submitInstitutionReview},
+		{"POST", "/reviews", s.submitReview},
 		{"GET", "/grants", s.grants},
 		{"GET", "/grants/due", s.dueTerms},
 		{"GET", "/grants/{id}", s.grant},
 		{"GET", "/grants/{id}/terms", s.terms},
 		{"GET", "/grants/{id}/terms/{index}", s.term},
+		{"GET", "/grants/{id}/lifecycle", s.grantLifecycle},
 		{"GET", "/activity", s.activity},
 		{"GET", "/activity/stream", s.activityStream},
 		{"GET", "/subscriptions", s.subscriptions},
@@ -104,6 +175,10 @@ func (s *Server) apiRoutes() []route {
 		{"DELETE", "/subscriptions/{id}", s.unsubscribe},
 		{"GET", "/stats", s.stats},
 		{"GET", "/indexer", s.indexer},
+		{"GET", "/notification-preferences/{address}", s.getNotificationPreferences},
+		{"POST", "/notification-preferences", s.createNotificationPreferences},
+		{"PUT", "/notification-preferences/{address}", s.updateNotificationPreferences},
+		{"DELETE", "/notification-preferences/{address}", s.deleteNotificationPreferences},
 	}
 }
 
@@ -157,12 +232,6 @@ func (s *Server) routesMux() *http.ServeMux {
 	return mux
 }
 
-// Routes returns the instrumented API route table. Every request is timed and
-// the Prometheus scrape endpoint at /metrics is served alongside the API.
-func (s *Server) Routes() http.Handler {
-	return metrics.MetricsMiddleware(s.routesMux())
-}
-
 // index describes the service at the root path. This API is headless, so
 // without it the root returns a bare "404 page not found", which reads as a
 // broken deployment to anyone opening the URL directly.
@@ -181,11 +250,15 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/v1/institutions/{address}",
 			"GET /api/v1/institutions/{address}/stats",
 			"GET /api/v1/institutions/{address}/grants?status=&limit=&cursor=",
+			"GET /api/v1/institutions/{address}/reviews",
+			"POST /api/v1/institutions/{address}/reviews",
+			"POST /api/v1/reviews",
 			"GET /api/v1/grants?sponsor=&institution=&status=&limit=&cursor=",
 			"GET /api/v1/grants/due?as_of=&limit=",
 			"GET /api/v1/grants/{id}",
 			"GET /api/v1/grants/{id}/terms",
 			"GET /api/v1/grants/{id}/terms/{index}",
+			"GET /api/v1/grants/{id}/lifecycle",
 			"GET /api/v1/activity?limit=&cursor=",
 			"GET /api/v1/activity/stream",
 			"GET /api/v1/subscriptions?address=",
@@ -194,6 +267,10 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/v1/subscriptions/stream?address=",
 			"GET /api/v1/stats",
 			"GET /api/v1/indexer",
+			"GET /api/v1/notification-preferences/{address}",
+			"POST /api/v1/notification-preferences",
+			"PUT /api/v1/notification-preferences/{address}",
+			"DELETE /api/v1/notification-preferences/{address}",
 			"GET /api/v2/* (same routes, next breaking-change line)",
 			"GET /metrics",
 			"GET /openapi.json",
@@ -313,15 +390,22 @@ func (s *Server) institutionStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
-// institutionGrants is the resource-shaped form of
-// GET /api/grants?institution={address}: clients that already hold an
-// institution address get its grants without assembling a query filter. It
-// returns the same {items, next_cursor, next_url} envelope as every other list
-// endpoint, honours ?status= the same way, and 404s for an address that is not
-// a known institution rather than returning an empty list that looks like a
-// school with no grants.
+// institutionGrants lists the grants directed at one institution. It is sugar
+// over GET /api/grants?institution=<address> that first confirms the
+// institution exists so an unknown address returns 404 rather than an empty
+// page.
 func (s *Server) institutionGrants(w http.ResponseWriter, r *http.Request) {
+	if !allowQueryParams(w, r, "status", "limit", "cursor") {
+		return
+	}
 	address := r.PathValue("address")
+	if _, err := s.store.Institution(r.Context(), address); errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "institution not found")
+		return
+	} else if err != nil {
+		writeInternal(w, r, "institution grants", err)
+		return
+	}
 	limit, cursor, ok := s.pageParams(w, r)
 	if !ok {
 		return
@@ -332,20 +416,76 @@ func (s *Server) institutionGrants(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, err := s.store.Institution(r.Context(), address); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "institution not found")
-			return
-		}
-		writeInternal(w, r, "get institution", err)
-		return
-	}
 	items, next, err := s.store.GrantsPage(r.Context(), "", address, r.URL.Query().Get("status"), cursor, limit)
 	if err != nil {
-		writeInternal(w, r, "list institution grants", err)
+		writeInternal(w, r, "institution grants", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
+}
+
+type reviewRequest struct {
+	Sponsor     string `json:"sponsor"`
+	Institution string `json:"institution"`
+	Rating      int    `json:"rating"`
+	Text        string `json:"text"`
+	Review      string `json:"review"`
+}
+
+func (s *Server) institutionReviews(w http.ResponseWriter, r *http.Request) {
+	reviews, rating, err := s.store.InstitutionReviews(r.Context(), r.PathValue("address"))
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "institution not found")
+		return
+	}
+	if err != nil {
+		writeInternal(w, r, "get institution reviews", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reviews": reviews, "rating": rating})
+}
+
+func (s *Server) submitInstitutionReview(w http.ResponseWriter, r *http.Request) {
+	var req reviewRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.Institution = r.PathValue("address")
+	s.submitReviewRequest(w, r, req)
+}
+
+func (s *Server) submitReview(w http.ResponseWriter, r *http.Request) {
+	var req reviewRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	s.submitReviewRequest(w, r, req)
+}
+
+func (s *Server) submitReviewRequest(w http.ResponseWriter, r *http.Request, req reviewRequest) {
+	if req.Text == "" {
+		req.Text = req.Review
+	}
+	if req.Sponsor == "" || req.Institution == "" {
+		writeError(w, http.StatusBadRequest, "sponsor and institution are required")
+		return
+	}
+	review, err := s.store.SubmitReview(r.Context(), req.Institution, req.Sponsor, req.Rating, req.Text)
+	if errors.Is(err, store.ErrNoCompletedGrant) {
+		writeError(w, http.StatusForbidden, "sponsor has no completed grant for institution")
+		return
+	}
+	if errors.Is(err, store.ErrReviewExists) {
+		writeError(w, http.StatusConflict, "review already exists")
+		return
+	}
+	if err != nil {
+		writeInternal(w, r, "submit review", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, review)
 }
 
 func (s *Server) grants(w http.ResponseWriter, r *http.Request) {
@@ -464,6 +604,31 @@ func (s *Server) term(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func (s *Server) grantLifecycle(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	if _, err := s.store.Grant(r.Context(), id); errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "grant not found")
+		return
+	} else if err != nil {
+		writeInternal(w, r, "get grant for lifecycle", err)
+		return
+	}
+	events, err := s.store.GrantActivity(r.Context(), id)
+	if err != nil {
+		writeInternal(w, r, "grant lifecycle", err)
+		return
+	}
+	transitions, err := buildGrantLifecycle(events)
+	if err != nil {
+		writeInternal(w, r, "build grant lifecycle", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, grantLifecycleResponse{GrantID: id, Transitions: transitions})
+}
+
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 	if !allowQueryParams(w, r, "limit", "cursor") {
 		return
@@ -483,6 +648,10 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, r, "list activity", err)
 		return
 	}
+	for _, item := range items {
+		logActivityCorrelation(r.Context(), "activity event served",
+			item.Ledger, item.TxHash, item.Contract, item.Event)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next, "next_url": nextPageURL(r, next)})
 }
 
@@ -501,6 +670,11 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil &&
+		!errors.Is(err, http.ErrNotSupported) {
+		writeInternal(w, r, "disable stream write deadline", err)
 		return
 	}
 	ch, cancel := s.broker.Subscribe()
@@ -540,9 +714,20 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 			if _, err := w.Write(frame); err != nil {
 				return
 			}
+			logActivityCorrelation(ctx, "activity event streamed",
+				ev.Ledger, ev.TxHash, ev.Contract, ev.Event)
 			flusher.Flush()
 		}
 	}
+}
+
+func logActivityCorrelation(ctx context.Context, msg string, ledger int64, txHash, contract, event string) {
+	slog.Default().DebugContext(ctx, msg,
+		"ledger", ledger,
+		"tx_hash", txHash,
+		"contract", contract,
+		"event", event,
+	)
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
@@ -653,11 +838,52 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	}
 }
 
+// problem is an RFC 7807 problem details body. error is kept as an extension
+// member so older clients that read {"error": ...} keep working.
+type problem struct {
+	Type   string `json:"type"`
+	Title  string `json:"title"`
+	Status int    `json:"status"`
+	Detail string `json:"detail"`
+	Error  string `json:"error"`
+}
+
 func writeError(w http.ResponseWriter, code int, msg string) {
-	writeJSON(w, code, map[string]string{"error": msg})
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(code)
+	if err := json.NewEncoder(w).Encode(problem{
+		Type:   "about:blank",
+		Title:  http.StatusText(code),
+		Status: code,
+		Detail: msg,
+		Error:  msg,
+	}); err != nil {
+		slog.Default().Error("write error response", "error", err)
+	}
+}
+
+// writeProblem returns an RFC 9457 problem-details body. Authentication
+// failures use it so a client gets one predictable shape (type, title, status,
+// detail) instead of guessing at the API's error envelope.
+func writeProblem(w http.ResponseWriter, code int, detail string) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(code)
+	title := http.StatusText(code)
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"type":   "about:blank",
+		"title":  title,
+		"status": code,
+		"detail": detail,
+	}); err != nil {
+		slog.Default().Error("write problem response", "error", err)
+	}
 }
 
 func writeInternal(w http.ResponseWriter, r *http.Request, op string, err error) {
 	slog.Default().ErrorContext(r.Context(), op, "error", err)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		writeError(w, http.StatusGatewayTimeout, "request timed out")
+		return
+	}
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
