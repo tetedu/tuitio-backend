@@ -49,7 +49,10 @@ them into a Postgres read model the frontend can query.
 | `GET /api/stats` | protocol counters |
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
 | `GET /openapi.json` | OpenAPI 3.1 description of every route above; a drift test keeps it in sync |
-| `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request-duration histogram) |
+| `GET /metrics` | Prometheus metrics (indexer lag, unused-index candidates, event/RPC counters, request-duration histogram) |
+
+See [PostgreSQL index usage monitoring](docs/index-usage.md) for interpreting
+the unused-index metric.
 
 ### List pagination
 
@@ -206,13 +209,18 @@ the indexer may go without advancing before `/readyz` reports not-ready,
 default 120), `DB_CONNECT_MAX_WAIT_SECONDS` (how long to retry the initial
 database connection on boot before exiting, so a database that is still waking
 or was just recreated does not crash-loop the service; default 60, 0 to fail
-fast).
+fast), `DB_WRITE_BATCH_SIZE` (maximum event rows per multi-row insert, default
+100, range 1-5000).
 
 ## Deployment
 
 A Render blueprint is included ([render.yaml](render.yaml)): web service from
 the Dockerfile plus a co-located Postgres, wired with the internal connection
-string.
+string. Render checks `/readyz` before routing traffic to a deployment; the
+probe requires a reachable database and a recently progressing indexer, unlike
+the process/database-only `/healthz` liveness probe. See the
+[blue-green deployment guide](docs/blue-green-deployments.md) for the rollout
+and migration compatibility requirements.
 
 The demo runs on Render's free tier, which spins the service down after about
 15 minutes of inactivity, so the first request afterwards pays a cold start. A
@@ -229,7 +237,8 @@ Render deletes a **free** Postgres 30 days after it is created. When that
 happens the service cannot resolve the database host and crash-loops on boot
 with `hostname resolving error: lookup dpg-… no such host`. (The connect-retry
 above only rides out a database that is *waking*; it cannot conjure a deleted
-one.) To recover:
+one.) Automated S3 backups and the restore procedure are covered in the
+[database backup guide](docs/database-backups.md). To recover:
 
 - **Blueprint re-sync (recommended).** Render Dashboard → Blueprints → the
   Tuitio blueprint → Sync. Because [render.yaml](render.yaml) declares both the

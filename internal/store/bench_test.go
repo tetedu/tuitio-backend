@@ -113,3 +113,31 @@ func BenchmarkStats(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkApplyTermEvents compares the multi-row event write path against a
+// batch size of one using the same embedded Postgres version as integration CI.
+func BenchmarkApplyTermEvents(b *testing.B) {
+	for i, batchSize := range []int{1, 100, 500} {
+		b.Run(fmt.Sprintf("batch_%d", batchSize), func(b *testing.B) {
+			st := newBenchStore(b, uint32(9900+i), 0, 1)
+			st.writeBatchSize = batchSize
+			events := make([]Applied, 1000)
+			for j := range events {
+				events[j] = Applied{
+					Event: "term_attested", Ledger: int64(j + 1),
+					Decoded: UpsertTerm{
+						GrantID: int64(j), TermIndex: 0, Status: "attested",
+						AttestedAt: int64(j + 1), ReleaseAfter: int64(j + 100),
+					},
+				}
+			}
+			ctx := context.Background()
+			b.ResetTimer()
+			for j := 0; j < b.N; j++ {
+				if err := st.Apply(ctx, events, int64(len(events))); err != nil {
+					b.Fatalf("apply events: %v", err)
+				}
+			}
+		})
+	}
+}

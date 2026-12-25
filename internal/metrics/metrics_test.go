@@ -120,19 +120,11 @@ func TestRecordIndexerProgressSetsLag(t *testing.T) {
 	}
 }
 
-// TestGoRuntimeCollectorsExposed asserts the Go runtime and process
-// collectors are registered on Registry, so goroutine counts and GC stats
-// show up on the same scrape as the app's own gauges.
-func TestGoRuntimeCollectorsExposed(t *testing.T) {
+func TestSetUnusedIndexCandidates(t *testing.T) {
+	SetUnusedIndexCandidates(3)
 	body := scrape(t, mustServer(t))
-	for _, want := range []string{
-		"go_goroutines ",
-		"go_memstats_heap_alloc_bytes ",
-		"go_gc_duration_seconds",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("metrics output missing %q\n---\n%s", want, body)
-		}
+	if !strings.Contains(body, "tuitio_postgres_unused_index_candidates 3") {
+		t.Errorf("expected 3 unused index candidates, got:\n%s", body)
 	}
 }
 

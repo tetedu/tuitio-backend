@@ -1,0 +1,43 @@
+name: Backup and restore
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  roundtrip:
+    name: PostgreSQL backup/restore round-trip
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+      RESTORE_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/backup_restore_test?sslmode=disable
+      S3_ENDPOINT: http://127.0.0.1:8333
+      S3_BUCKET: tuitio-backup-test
+      S3_PREFIX: tuitio/postgres
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_DEFAULT_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build backup image
+        run: docker build -f ops/backup.Dockerfile -t tuitio-backup .
+      - name: Start S3-compatible test service
+        run: docker run --detach --publish 8333:8333 chrislusf/seaweedfs:latest server -s3
+      - name: Verify backup and restore
+        run: sh ops/test-backup-restore.sh

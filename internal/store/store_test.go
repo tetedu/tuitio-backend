@@ -188,6 +188,91 @@ func TestApplyIsIdempotentOnReplay(t *testing.T) {
 	}
 }
 
+func TestApplyBatchesWritesWithoutChangingEventOrder(t *testing.T) {
+	st := newTestStore(t)
+	st.writeBatchSize = 10
+	ctx := context.Background()
+	events := []Applied{
+		{Event: "grant_created", Ledger: 1, Decoded: UpsertGrant{
+			GrantID: 1, Sponsor: "S", Beneficiary: "B", Institution: "I", Token: "T",
+			TermAmount: 10, TermsTotal: 2,
+		}},
+		{Event: "grant_created", Ledger: 2, Decoded: UpsertGrant{
+			GrantID: 2, Sponsor: "S", Beneficiary: "B", Institution: "I", Token: "T",
+			TermAmount: 10, TermsTotal: 2,
+		}},
+		{Event: "term_attested", Ledger: 3, Decoded: UpsertTerm{
+			GrantID: 1, TermIndex: 0, Status: "attested", AttestedAt: 20, ReleaseAfter: 30,
+		}},
+		{Event: "term_disputed", Ledger: 4, Decoded: UpsertTerm{
+			GrantID: 1, TermIndex: 0, Status: "disputed",
+		}},
+		{Event: "term_attested", Ledger: 5, Decoded: UpsertTerm{
+			GrantID: 2, TermIndex: 0, Status: "attested", AttestedAt: 40, ReleaseAfter: 50,
+		}},
+	}
+	if err := st.Apply(ctx, events, 5); err != nil {
+		t.Fatalf("apply batched events: %v", err)
+	}
+	terms, err := st.Terms(ctx, 1)
+	if err != nil {
+		t.Fatalf("terms: %v", err)
+	}
+	if len(terms) != 2 || terms[0].Status != "disputed" || terms[0].AttestedAt != 20 || terms[0].ReleaseAfter != 30 {
+		t.Fatalf("term after ordered batched writes = %+v", terms)
+	}
+}
+
+func TestRecordActivitiesUsesIdempotentBatchWrites(t *testing.T) {
+	st := newTestStore(t)
+	st.writeBatchSize = 2
+	ctx := context.Background()
+	event := ActivityInput{
+		Ledger: 1, TxHash: "tx1", Contract: "contract", Event: "event",
+		Payload: map[string]string{"value": "same"}, EventXDR: "xdr",
+	}
+	if err := st.RecordActivities(ctx, []ActivityInput{event, event, {
+		Ledger: 2, TxHash: "tx2", Contract: "contract", Event: "event",
+		Payload: map[string]string{"value": "other"},
+	}}); err != nil {
+		t.Fatalf("record activities: %v", err)
+	}
+	var count int
+	if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM activity`).Scan(&count); err != nil {
+		t.Fatalf("count activity: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("activity rows = %d, want 2", count)
+	}
+}
+
+func TestIndexUsageProtectsConstraintIndexes(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	if _, err := st.pool.Exec(ctx, `
+		CREATE TABLE index_usage_test (id INT PRIMARY KEY, value INT);
+		CREATE INDEX index_usage_test_value_idx ON index_usage_test (value);
+	`); err != nil {
+		t.Fatalf("create test indexes: %v", err)
+	}
+	usage, err := st.IndexUsage(ctx)
+	if err != nil {
+		t.Fatalf("index usage: %v", err)
+	}
+	foundCandidate, foundPrimary := false, false
+	for _, index := range usage {
+		switch index.Index {
+		case "index_usage_test_value_idx":
+			foundCandidate = index.DropCandidate && index.Scans == 0
+		case "index_usage_test_pkey":
+			foundPrimary = !index.DropCandidate
+		}
+	}
+	if !foundCandidate || !foundPrimary {
+		t.Fatalf("candidate=%t primary-protected=%t; indexes=%+v", foundCandidate, foundPrimary, usage)
+	}
+}
+
 func TestGrantFilters(t *testing.T) {
 	st := newTestStore(t)
 	applyFixture(t, st)

@@ -303,6 +303,8 @@ func eventName(ev rpc.Event) string {
 }
 
 func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
+	var records []store.ActivityInput
+	var published []activity.Event
 	for _, ev := range events {
 		name := eventName(ev)
 		if name == "" {
@@ -312,23 +314,25 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		if err != nil || decoded == nil {
 			continue
 		}
-		// GrantCreated arrives without a timestamp; use the attested-free
-		// fields as-is. The activity row keeps the raw payload.
-		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded, ev.Value); err != nil {
-			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
-			return
-		}
+		records = append(records, store.ActivityInput{
+			Ledger: int64(ev.Ledger), TxHash: ev.TxHash, Contract: ev.ContractID,
+			Event: name, Payload: decoded, EventXDR: ev.Value,
+		})
 		if ix.broker != nil {
-			if raw, mErr := json.Marshal(decoded); mErr == nil {
-				ix.broker.Publish(activity.Event{
-					Ledger:   int64(ev.Ledger),
-					TxHash:   ev.TxHash,
-					Contract: ev.ContractID,
-					Event:    name,
-					Payload:  raw,
-					SeenAt:   time.Now().UTC(),
+			raw, mErr := json.Marshal(decoded)
+			if mErr == nil {
+				published = append(published, activity.Event{
+					Ledger: int64(ev.Ledger), TxHash: ev.TxHash, Contract: ev.ContractID,
+					Event: name, Payload: raw, SeenAt: time.Now().UTC(),
 				})
 			}
 		}
+	}
+	if err := ix.store.RecordActivities(ctx, records); err != nil {
+		slog.Default().ErrorContext(ctx, "indexer record activity", "count", len(records), "error", err)
+		return
+	}
+	for _, ev := range published {
+		ix.broker.Publish(ev)
 	}
 }

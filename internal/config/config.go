@@ -24,6 +24,7 @@ type Config struct {
 	DBConnectMaxWaitSeconds  int // how long to retry the initial DB connection on boot
 	DBMaxConns               int32
 	DBMaxConnLifetimeSeconds int
+	DBWriteBatchSize         int
 }
 
 // Load reads configuration and fails fast on anything missing or malformed.
@@ -112,6 +113,12 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("DB_MAX_CONN_LIFETIME_SECONDS must be a non-negative integer")
 	}
 	c.DBMaxConnLifetimeSeconds = dbMaxLife
+
+	dbBatchSize, err := strconv.Atoi(getenv("DB_WRITE_BATCH_SIZE", "100"))
+	if err != nil || dbBatchSize < 1 || dbBatchSize > 5000 {
+		return c, fmt.Errorf("DB_WRITE_BATCH_SIZE must be an integer between 1 and 5000")
+	}
+	c.DBWriteBatchSize = dbBatchSize
 
 	return c, nil
 }
