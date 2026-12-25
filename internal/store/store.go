@@ -14,6 +14,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/tetedu/tuitio-backend/internal/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // PoolConfig holds connection-pool tuning knobs exposed through environment
@@ -109,116 +112,11 @@ func retryUntil(ctx context.Context, maxWait, initialBackoff, maxBackoff time.Du
 
 func (s *Store) Close() { s.pool.Close() }
 
+// migrate applies every schema migration embedded under migrations/ that
+// schema_migrations does not yet record, in version order. See migrate.go.
 func (s *Store) migrate(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, schema)
-	return err
+	return runMigrations(ctx, s.pool)
 }
-
-const schema = `
-CREATE TABLE IF NOT EXISTS indexer_state (
-    id            INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    cursor_ledger BIGINT NOT NULL DEFAULT 0
-);
-
--- Added after the initial release; ALTER keeps existing deployments working.
-ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS chain_tip BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
-ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS last_gap_from BIGINT;
-ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS last_gap_to BIGINT;
-ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS last_gap_at TIMESTAMPTZ;
-ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS last_reconcile_at TIMESTAMPTZ;
-ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS last_reconcile_repairs INT;
-
-CREATE TABLE IF NOT EXISTS institutions (
-    address       TEXT PRIMARY KEY,
-    payout        TEXT NOT NULL,
-    name          TEXT NOT NULL,
-    country       TEXT NOT NULL,
-    status        TEXT NOT NULL DEFAULT 'pending',
-    registered_at BIGINT NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS grants (
-    grant_id     BIGINT PRIMARY KEY,
-    sponsor      TEXT NOT NULL,
-    beneficiary  TEXT NOT NULL,
-    institution  TEXT NOT NULL,
-    token        TEXT NOT NULL,
-    term_amount  BIGINT NOT NULL,
-    terms_total  INT NOT NULL,
-    next_term    INT NOT NULL DEFAULT 0,
-    status       TEXT NOT NULL DEFAULT 'active',
-    created_at   BIGINT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS terms (
-    grant_id      BIGINT NOT NULL,
-    term_index    INT NOT NULL,
-    status        TEXT NOT NULL,
-    attested_at   BIGINT NOT NULL DEFAULT 0,
-    release_after BIGINT NOT NULL DEFAULT 0,
-    PRIMARY KEY (grant_id, term_index)
-);
-
-CREATE TABLE IF NOT EXISTS activity (
-    event_key TEXT PRIMARY KEY,
-    ledger    BIGINT NOT NULL,
-    tx_hash   TEXT NOT NULL,
-    contract  TEXT NOT NULL,
-    event     TEXT NOT NULL,
-    payload   JSONB NOT NULL,
-    seen_at   TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_xdr TEXT;
-CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
-
--- Covering indexes for the hot list queries: GrantsPage filters on sponsor,
--- institution and status (singly or combined) and always orders by grant_id
--- DESC, so each filter column gets an index with grant_id trailing to serve
--- both the filter and the sort without a separate sort step.
-CREATE INDEX IF NOT EXISTS grants_sponsor_idx ON grants (sponsor, grant_id DESC);
-CREATE INDEX IF NOT EXISTS grants_institution_idx ON grants (institution, grant_id DESC);
-CREATE INDEX IF NOT EXISTS grants_status_idx ON grants (status, grant_id DESC);
-
--- InstitutionsPage keyset-paginates on (registered_at, address); the primary
--- key alone (address) cannot serve that order.
-CREATE INDEX IF NOT EXISTS institutions_registered_idx ON institutions (registered_at DESC, address DESC);
-
-INSERT INTO indexer_state (id, cursor_ledger) VALUES (1, 0)
-ON CONFLICT (id) DO NOTHING;
-
-CREATE TABLE IF NOT EXISTS subscriptions (
-    id          BIGSERIAL PRIMARY KEY,
-    address     TEXT NOT NULL,
-    target_type TEXT NOT NULL CHECK (target_type IN ('grant', 'institution')),
-    target_id   TEXT NOT NULL,
-    channel     TEXT NOT NULL CHECK (channel IN ('webhook', 'sse')),
-    webhook_url TEXT NOT NULL DEFAULT '',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (address, target_type, target_id, channel, webhook_url)
-);
-CREATE INDEX IF NOT EXISTS subscriptions_address_idx ON subscriptions (address);
-
-CREATE TABLE IF NOT EXISTS notifications (
-    id              BIGSERIAL PRIMARY KEY,
-    subscription_id BIGINT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
-    event_key       TEXT NOT NULL,
-    ledger          BIGINT NOT NULL,
-    tx_hash         TEXT NOT NULL,
-    contract        TEXT NOT NULL,
-    event           TEXT NOT NULL,
-    payload         JSONB NOT NULL,
-    channel         TEXT NOT NULL,
-    webhook_url     TEXT NOT NULL DEFAULT '',
-    status          TEXT NOT NULL DEFAULT 'pending',
-    attempts        INT NOT NULL DEFAULT 0,
-    last_error      TEXT NOT NULL DEFAULT '',
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    delivered_at    TIMESTAMPTZ,
-    UNIQUE (subscription_id, event_key)
-);
-CREATE INDEX IF NOT EXISTS notifications_pending_idx ON notifications (status, id) WHERE status = 'pending';
-`
 
 // ----- indexer state --------------------------------------------------------
 
@@ -304,7 +202,16 @@ func (s *Store) SetCursor(ctx context.Context, cursor int64) error {
 
 // Apply runs one event batch in a transaction so the cursor and the state it
 // reflects always commit together.
-func (s *Store) Apply(ctx context.Context, events []Applied, cursor int64) error {
+func (s *Store) Apply(ctx context.Context, events []Applied, cursor int64) (err error) {
+	ctx, span := otel.Tracer.Start(ctx, "store.Apply")
+	span.SetAttributes(attribute.Int("events", len(events)), attribute.Int64("cursor", cursor))
+	defer func() {
+		if err != nil {
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)

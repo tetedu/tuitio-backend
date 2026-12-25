@@ -11,6 +11,10 @@ import (
 	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/tetedu/tuitio-backend/internal/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 type Client struct {
@@ -119,7 +123,16 @@ type getLatestLedgerResult struct {
 	Sequence     uint32 `json:"sequence"`
 }
 
-func (c *Client) call(ctx context.Context, method string, params rpcParams, out any) error {
+func (c *Client) call(ctx context.Context, method string, params rpcParams, out any) (err error) {
+	ctx, span := otel.Tracer.Start(ctx, "rpc."+method)
+	defer func() {
+		if err != nil {
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	span.SetAttributes(attribute.String("rpc.method", method))
+
 	body, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: 1, Method: method, Params: params})
 	if err != nil {
 		return fmt.Errorf("marshal request: %w", err)

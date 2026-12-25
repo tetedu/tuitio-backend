@@ -41,6 +41,14 @@ var (
 		Help:    "API request latency in seconds, labelled by method and status code.",
 		Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1},
 	}, []string{"method", "code"})
+	indexerDecodeErrorsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "tuitio_indexer_decode_errors_total",
+		Help: "Total number of contract events the indexer failed to decode, labelled by contract.",
+	}, []string{"contract"})
+	indexerSkippedEventsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "tuitio_indexer_skipped_events_total",
+		Help: "Total number of events the indexer saw but did not apply, labelled by contract and reason.",
+	}, []string{"contract", "reason"})
 )
 
 func init() {
@@ -50,6 +58,8 @@ func init() {
 		httpInFlight,
 		httpRequestsTotal,
 		httpRequestDuration,
+		indexerDecodeErrorsTotal,
+		indexerSkippedEventsTotal,
 		// Go runtime and process collectors: goroutine count, GC pause/heap
 		// stats, and process CPU/memory/fd usage. Without these a goroutine
 		// leak or GC pressure building up in production is invisible until it
@@ -58,6 +68,17 @@ func init() {
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
+}
+
+// RecordDecodeError counts a contract event the indexer failed to decode.
+func RecordDecodeError(contract string) {
+	indexerDecodeErrorsTotal.WithLabelValues(contract).Inc()
+}
+
+// RecordSkippedEvent counts an event the indexer saw but did not apply, such
+// as one from an unrecognised contract or with an unknown event name.
+func RecordSkippedEvent(contract, reason string) {
+	indexerSkippedEventsTotal.WithLabelValues(contract, reason).Inc()
 }
 
 // SetIndexerLag records how far the indexer is behind. A negative lag (the

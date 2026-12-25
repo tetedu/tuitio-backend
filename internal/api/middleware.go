@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/tetedu/tuitio-backend/internal/log"
+	"github.com/tetedu/tuitio-backend/internal/otel"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // statusRecorder captures the response status so the access log can report it.
@@ -43,6 +45,19 @@ func (s *Server) RequestIDMiddleware(next http.Handler) http.Handler {
 		r = r.WithContext(log.WithRequestID(r.Context(), id))
 		w.Header().Set("X-Request-Id", id)
 		next.ServeHTTP(w, r)
+	})
+}
+
+// TracingMiddleware starts a span for each request, named by method and path,
+// so an API request can be traced end to end alongside the indexer spans it
+// may share a request-scoped context with (e.g. none today, but this keeps
+// the API on the same tracer as the RPC -> indexer -> store pipeline).
+func (s *Server) TracingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, span := otel.Tracer.Start(r.Context(), "http."+r.Method+" "+r.URL.Path)
+		defer span.End()
+		span.SetAttributes(attribute.String("http.method", r.Method), attribute.String("http.path", r.URL.Path))
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/tetedu/tuitio-backend/internal/activity"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
+	"github.com/tetedu/tuitio-backend/internal/otel"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
 )
@@ -97,6 +98,9 @@ func (ix *Indexer) initCursor(ctx context.Context) {
 }
 
 func (ix *Indexer) pollOnce(ctx context.Context) {
+	ctx, span := otel.Tracer.Start(ctx, "indexer.pollOnce")
+	defer span.End()
+
 	jumped := false
 	for {
 		cursor, err := ix.store.Cursor(ctx)
@@ -160,9 +164,11 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			decoded, err := decodeEvent(ev)
 			if err != nil {
 				slog.Default().WarnContext(ctx, "indexer skipping undecodable event", "ledger", ev.Ledger, "error", err)
+				metrics.RecordDecodeError(ev.ContractID)
 				continue
 			}
 			if decoded == nil {
+				metrics.RecordSkippedEvent(ev.ContractID, "unrecognized")
 				continue
 			}
 			applied = append(applied, store.Applied{
