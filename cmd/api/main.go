@@ -17,10 +17,12 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/config"
 	"github.com/tetedu/tuitio-backend/internal/indexer"
 	"github.com/tetedu/tuitio-backend/internal/log"
+	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/notify"
 	"github.com/tetedu/tuitio-backend/internal/reconcile"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/webhook"
 )
 
 func main() {
@@ -47,6 +49,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer st.Close()
+	go monitorDatabasePool(ctx, st)
 
 	client := rpc.New(cfg.RpcURL)
 	ix := indexer.New(client, st,
@@ -60,6 +63,14 @@ func main() {
 	// client stall never backs up the indexer.
 	broker := activity.NewBroker(256)
 	ix.SetBroker(broker)
+	// Webhook dispatcher: queues signed deliveries for grant state changes and
+	// retries failures with exponential backoff.
+	webhooks := webhook.New(st, webhook.Options{
+		MaxAttempts: cfg.WebhookMaxAttempts,
+		BaseBackoff: time.Duration(cfg.WebhookBaseBackoffSecs) * time.Second,
+		Poll:        time.Duration(cfg.WebhookPollSeconds) * time.Second,
+	})
+	ix.SetWebhookService(webhooks)
 	// Simulation needs an existing account to name as the transaction source;
 	// it neither signs nor submits, so any funded address works.
 	reconcileSource := os.Getenv("RECONCILE_SOURCE")
@@ -83,7 +94,11 @@ func main() {
 		},
 	)
 	ix.SetGapHandler(func(ctx context.Context) { super.Trigger(ctx) })
-	super.StartPeriodic(ctx, time.Duration(cfg.ReconcileIntervalSeconds)*time.Second)
+	if cfg.IndexerEnabled {
+		super.StartPeriodic(ctx, time.Duration(cfg.ReconcileIntervalSeconds)*time.Second)
+	} else {
+		slog.Default().Info("indexer disabled")
+	}
 
 	// Reload log level on SIGHUP so production can be made verbose without a
 	// redeploy: `kill -HUP <pid>` or update LOG_LEVEL and signal.
@@ -97,19 +112,37 @@ func main() {
 		}
 	}()
 
-	go ix.Run(ctx)
+	if cfg.IndexerEnabled {
+		go ix.Run(ctx)
+	}
+	go webhooks.Run(ctx)
 
 	// Deliver queued subscription notifications to webhook subscribers. SSE
 	// notifications are delivered by GET /api/subscriptions/stream.
 	go notify.NewDispatcher(st).Run(ctx)
 
+	apiServer := api.New(st).
+		SetActivityBroker(broker).
+		WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds) * time.Second)
+	if cfg.AuthEnabled {
+		apiServer = apiServer.WithAuth(api.AuthConfig{
+			JWKSURL:  cfg.AuthJWKSURL,
+			Issuer:   cfg.AuthIssuer,
+			Audience: cfg.AuthAudience,
+			APIKeys:  st,
+		})
+	} else {
+		apiServer = apiServer.WithoutAuth()
+	}
+	slog.Default().Info("api authentication", "mode", cfg.AuthMode())
+
 	srv := &http.Server{
-		Addr: net.JoinHostPort(cfg.Host, cfg.Port),
-		Handler: api.NewHandler(api.New(st).
-			SetActivityBroker(broker).
-			WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds)*time.Second),
-			cfg.AllowedOrigins, cfg.CacheMaxAge),
+		Addr:              net.JoinHostPort(cfg.Host, cfg.Port),
+		Handler:           api.NewHandler(apiServer.SetGrantStateReader(esc), cfg.AllowedOrigins, cfg.CacheMaxAge),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	// Dropping SSE clients here (rather than waiting for the shutdown timeout
 	// to kill their connections) lets them see a clean stream end.
@@ -130,4 +163,23 @@ func main() {
 		slog.Default().Error("api shutdown", "error", err)
 	}
 	os.Exit(0)
+}
+
+func monitorDatabasePool(ctx context.Context, st *store.Store) {
+	record := func() {
+		acquired, maximum := st.ConnectionPoolStats()
+		metrics.RecordDatabasePoolStats(acquired, maximum)
+	}
+	record()
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			record()
+		}
+	}
 }

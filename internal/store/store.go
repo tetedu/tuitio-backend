@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -110,6 +112,13 @@ func retryUntil(ctx context.Context, maxWait, initialBackoff, maxBackoff time.Du
 
 func (s *Store) Close() { s.pool.Close() }
 
+// ConnectionPoolStats returns the number of acquired and configured maximum
+// database connections.
+func (s *Store) ConnectionPoolStats() (acquired, maximum int32) {
+	stats := s.pool.Stat()
+	return stats.AcquiredConns(), stats.MaxConns()
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, schema)
 	return err
@@ -138,6 +147,8 @@ CREATE TABLE IF NOT EXISTS institutions (
     status        TEXT NOT NULL DEFAULT 'pending',
     registered_at BIGINT NOT NULL DEFAULT 0
 );
+ALTER TABLE institutions ADD COLUMN IF NOT EXISTS average_rating NUMERIC(3,2);
+ALTER TABLE institutions ADD COLUMN IF NOT EXISTS rating_count INT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS grants (
     grant_id     BIGINT PRIMARY KEY,
@@ -151,6 +162,11 @@ CREATE TABLE IF NOT EXISTS grants (
     status       TEXT NOT NULL DEFAULT 'active',
     created_at   BIGINT NOT NULL
 );
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'grants_institution_fkey' AND conrelid = 'grants'::regclass) THEN
+        ALTER TABLE grants ADD CONSTRAINT grants_institution_fkey FOREIGN KEY (institution) REFERENCES institutions(address);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS terms (
     grant_id      BIGINT NOT NULL,
@@ -160,18 +176,115 @@ CREATE TABLE IF NOT EXISTS terms (
     release_after BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (grant_id, term_index)
 );
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'terms_grant_id_fkey' AND conrelid = 'terms'::regclass) THEN
+        ALTER TABLE terms ADD CONSTRAINT terms_grant_id_fkey FOREIGN KEY (grant_id) REFERENCES grants(grant_id) ON DELETE CASCADE;
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS reviews (
+    id          BIGSERIAL PRIMARY KEY,
+    sponsor     TEXT NOT NULL,
+    institution TEXT NOT NULL REFERENCES institutions(address) ON DELETE CASCADE,
+    grant_id    BIGINT NOT NULL REFERENCES grants(grant_id) ON DELETE CASCADE,
+    rating      SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    review_text TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (sponsor, institution)
+);
+
+ALTER TABLE institutions DROP CONSTRAINT IF EXISTS institutions_status_check;
+ALTER TABLE institutions ADD CONSTRAINT institutions_status_check CHECK (status IN ('pending', 'verified', 'suspended'));
+ALTER TABLE institutions DROP CONSTRAINT IF EXISTS institutions_registered_at_check;
+ALTER TABLE institutions ADD CONSTRAINT institutions_registered_at_check CHECK (registered_at >= 0);
+ALTER TABLE institutions DROP CONSTRAINT IF EXISTS institutions_rating_count_check;
+ALTER TABLE institutions ADD CONSTRAINT institutions_rating_count_check CHECK (rating_count >= 0);
+
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_status_check;
+ALTER TABLE grants ADD CONSTRAINT grants_status_check CHECK (status IN ('active', 'completed', 'cancelled'));
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_term_amount_check;
+ALTER TABLE grants ADD CONSTRAINT grants_term_amount_check CHECK (term_amount >= 0);
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_terms_total_check;
+ALTER TABLE grants ADD CONSTRAINT grants_terms_total_check CHECK (terms_total > 0);
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_next_term_check;
+ALTER TABLE grants ADD CONSTRAINT grants_next_term_check CHECK (next_term >= 0 AND next_term <= terms_total);
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_created_at_check;
+ALTER TABLE grants ADD CONSTRAINT grants_created_at_check CHECK (created_at >= 0);
+
+ALTER TABLE terms DROP CONSTRAINT IF EXISTS terms_status_check;
+ALTER TABLE terms ADD CONSTRAINT terms_status_check CHECK (status IN ('pending', 'attested', 'released', 'disputed', 'refunded'));
+ALTER TABLE terms DROP CONSTRAINT IF EXISTS terms_term_index_check;
+ALTER TABLE terms ADD CONSTRAINT terms_term_index_check CHECK (term_index >= 0);
+ALTER TABLE terms DROP CONSTRAINT IF EXISTS terms_attested_at_check;
+ALTER TABLE terms ADD CONSTRAINT terms_attested_at_check CHECK (attested_at >= 0);
+ALTER TABLE terms DROP CONSTRAINT IF EXISTS terms_release_after_check;
+ALTER TABLE terms ADD CONSTRAINT terms_release_after_check CHECK (release_after >= 0);
+
+CREATE OR REPLACE FUNCTION refresh_institution_rating(target_institution TEXT)
+RETURNS VOID LANGUAGE sql AS $$
+    UPDATE institutions
+    SET average_rating = (SELECT AVG(r.rating)::NUMERIC(3,2) FROM reviews r WHERE r.institution = target_institution),
+        rating_count = (SELECT COUNT(*)::INT FROM reviews r WHERE r.institution = target_institution)
+    WHERE address = target_institution;
+$$;
+
+CREATE OR REPLACE FUNCTION reviews_refresh_rating()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        PERFORM refresh_institution_rating(OLD.institution);
+    ELSE
+        PERFORM refresh_institution_rating(NEW.institution);
+        IF TG_OP = 'UPDATE' AND OLD.institution IS DISTINCT FROM NEW.institution THEN
+            PERFORM refresh_institution_rating(OLD.institution);
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS reviews_refresh_rating ON reviews;
+CREATE TRIGGER reviews_refresh_rating
+AFTER INSERT OR UPDATE OR DELETE ON reviews
+FOR EACH ROW EXECUTE FUNCTION reviews_refresh_rating();
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_hash   TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at TIMESTAMPTZ
+);
 
 CREATE TABLE IF NOT EXISTS activity (
-    event_key TEXT PRIMARY KEY,
-    ledger    BIGINT NOT NULL,
-    tx_hash   TEXT NOT NULL,
-    contract  TEXT NOT NULL,
-    event     TEXT NOT NULL,
-    payload   JSONB NOT NULL,
-    seen_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    event_key        TEXT PRIMARY KEY,
+    event_id         TEXT NOT NULL DEFAULT '',
+    ledger           BIGINT NOT NULL,
+    ledger_closed_at TIMESTAMPTZ,
+    tx_hash          TEXT NOT NULL,
+    contract         TEXT NOT NULL,
+    event            TEXT NOT NULL,
+    payload          JSONB NOT NULL,
+    seen_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_xdr TEXT;
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS ledger_closed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
+CREATE INDEX IF NOT EXISTS activity_grant_id_idx
+    ON activity ((payload->>'GrantID'), ledger, event_id);
+
+-- Sponsors configure which grant events they want to be notified about.
+-- One row per sponsor address; absent row means the sponsor has not configured
+-- preferences yet. updated_at records the last write so delivery workers can
+-- see when a preference changed.
+CREATE TABLE IF NOT EXISTS notification_preferences (
+    sponsor_address TEXT PRIMARY KEY,
+    attestation     BOOLEAN NOT NULL DEFAULT TRUE,
+    dispute         BOOLEAN NOT NULL DEFAULT TRUE,
+    release         BOOLEAN NOT NULL DEFAULT TRUE,
+    expiry          BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 -- Covering indexes for the hot list queries: GrantsPage filters on sponsor,
 -- institution and status (singly or combined) and always orders by grant_id
@@ -193,6 +306,42 @@ CREATE INDEX IF NOT EXISTS institutions_registered_idx ON institutions (register
 
 INSERT INTO indexer_state (id, cursor_ledger) VALUES (1, 0)
 ON CONFLICT (id) DO NOTHING;
+
+-- Webhook subscriptions and delivery log. A subscription registers a callback
+-- URL, the events it wants, and the shared secret used to sign payloads. Each
+-- delivery row is one attempt-tracking unit, unique per (subscription, event)
+-- so replaying an indexed batch never queues duplicate webhooks.
+CREATE TABLE IF NOT EXISTS webhook_subscriptions (
+    id          BIGSERIAL PRIMARY KEY,
+    url         TEXT NOT NULL,
+    secret      TEXT NOT NULL,
+    events      TEXT[] NOT NULL,
+    active      BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id               BIGSERIAL PRIMARY KEY,
+    subscription_id  BIGINT NOT NULL REFERENCES webhook_subscriptions(id) ON DELETE CASCADE,
+    event_key        TEXT NOT NULL,
+    event            TEXT NOT NULL,
+    grant_id         BIGINT NOT NULL DEFAULT 0,
+    payload          JSONB NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'pending',
+    attempts         INT NOT NULL DEFAULT 0,
+    last_status_code INT,
+    last_error       TEXT,
+    next_attempt_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    delivered_at     TIMESTAMPTZ,
+    UNIQUE (subscription_id, event_key)
+);
+
+CREATE INDEX IF NOT EXISTS webhook_deliveries_due_idx
+    ON webhook_deliveries (next_attempt_at)
+    WHERE status IN ('pending', 'retrying');
+CREATE INDEX IF NOT EXISTS webhook_deliveries_sub_idx
+    ON webhook_deliveries (subscription_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS subscriptions (
     id          BIGSERIAL PRIMARY KEY,
@@ -457,7 +606,34 @@ type SetGrantStatus struct {
 
 // ReconcileGrant overwrites a grant row with authoritative contract state.
 func (s *Store) ReconcileGrant(ctx context.Context, g Grant) error {
-	_, err := s.pool.Exec(ctx, `
+	return upsertGrant(ctx, s.pool, g)
+}
+
+// ImportGrants upserts all supplied chain-validated grants atomically.
+func (s *Store) ImportGrants(ctx context.Context, grants []Grant) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin grant import: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for i, g := range grants {
+		if err := upsertGrant(ctx, tx, g); err != nil {
+			return fmt.Errorf("upsert imported grant %d at index %d: %w", g.GrantID, i, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit grant import: %w", err)
+	}
+	return nil
+}
+
+type grantExecer interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func upsertGrant(ctx context.Context, exec grantExecer, g Grant) error {
+	_, err := exec.Exec(ctx, `
 		INSERT INTO grants (grant_id, sponsor, beneficiary, institution, token,
 		                    term_amount, terms_total, next_term, status, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -507,7 +683,7 @@ func (s *Store) ReconcileInstitution(ctx context.Context, i Institution) error {
 // RecordActivity writes an event to the audit feed, keyed by a hash of its
 // identity so replays are no-ops. The optional eventXDR preserves the raw
 // envelope so any decoding can be re-derived and audited later.
-func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contract, event string, payload any, eventXDR string) error {
+func (s *Store) RecordActivity(ctx context.Context, ledger int64, eventID, txHash, contract, event string, payload any, eventXDR string, ledgerClosedAt time.Time) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -517,11 +693,17 @@ func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contra
 	if eventXDR != "" {
 		xdrVal = &eventXDR
 	}
+	var closedAtVal *time.Time
+	if !ledgerClosedAt.IsZero() {
+		closedAtVal = &ledgerClosedAt
+	}
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO activity (event_key, ledger, tx_hash, contract, event, payload, event_xdr)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (event_key) DO NOTHING`,
-		hex.EncodeToString(key[:]), ledger, txHash, contract, event, raw, xdrVal)
+		INSERT INTO activity (event_key, event_id, ledger, ledger_closed_at, tx_hash, contract, event, payload, event_xdr)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT (event_key) DO UPDATE SET
+			event_id = CASE WHEN activity.event_id = '' THEN EXCLUDED.event_id ELSE activity.event_id END,
+			ledger_closed_at = COALESCE(activity.ledger_closed_at, EXCLUDED.ledger_closed_at)`,
+		hex.EncodeToString(key[:]), eventID, ledger, closedAtVal, txHash, contract, event, raw, xdrVal)
 	return err
 }
 
@@ -534,6 +716,97 @@ type Institution struct {
 	Country      string `json:"country"`
 	Status       string `json:"status"`
 	RegisteredAt int64  `json:"registered_at"`
+}
+
+type Review struct {
+	ID          int64     `json:"id"`
+	Sponsor     string    `json:"sponsor"`
+	Institution string    `json:"institution"`
+	GrantID     int64     `json:"grant_id"`
+	Rating      int       `json:"rating"`
+	Text        string    `json:"text"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type InstitutionRating struct {
+	Institution   string   `json:"institution"`
+	AverageRating *float64 `json:"average_rating"`
+	RatingCount   int      `json:"rating_count"`
+}
+
+var (
+	ErrNoCompletedGrant = fmt.Errorf("no completed grant for sponsor and institution")
+	ErrReviewExists     = fmt.Errorf("review already exists")
+)
+
+func (s *Store) SubmitReview(ctx context.Context, institution, sponsor string, rating int, text string) (Review, error) {
+	var review Review
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return review, err
+	}
+	defer tx.Rollback(ctx)
+
+	var grantID int64
+	err = tx.QueryRow(ctx, `
+		SELECT grant_id FROM grants
+		WHERE sponsor = $1 AND institution = $2 AND status = 'completed'
+		ORDER BY grant_id DESC LIMIT 1`, sponsor, institution).Scan(&grantID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return review, ErrNoCompletedGrant
+	}
+	if err != nil {
+		return review, err
+	}
+
+	err = tx.QueryRow(ctx, `
+		INSERT INTO reviews (sponsor, institution, grant_id, rating, review_text)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, created_at`, sponsor, institution, grantID, rating, text).
+		Scan(&review.ID, &review.CreatedAt)
+	if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23505" {
+		return review, ErrReviewExists
+	}
+	if err != nil {
+		return review, err
+	}
+	review.Sponsor = sponsor
+	review.Institution = institution
+	review.GrantID = grantID
+	review.Rating = rating
+	review.Text = text
+	return review, tx.Commit(ctx)
+}
+
+func (s *Store) InstitutionReviews(ctx context.Context, institution string) ([]Review, InstitutionRating, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, sponsor, institution, grant_id, rating, review_text, created_at
+		FROM reviews WHERE institution = $1 ORDER BY created_at DESC, id DESC`, institution)
+	if err != nil {
+		return nil, InstitutionRating{}, err
+	}
+	defer rows.Close()
+	reviews := []Review{}
+	for rows.Next() {
+		var r Review
+		if err := rows.Scan(&r.ID, &r.Sponsor, &r.Institution, &r.GrantID, &r.Rating, &r.Text, &r.CreatedAt); err != nil {
+			return nil, InstitutionRating{}, err
+		}
+		reviews = append(reviews, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, InstitutionRating{}, err
+	}
+
+	var rating InstitutionRating
+	rating.Institution = institution
+	err = s.pool.QueryRow(ctx, `
+		SELECT rating_count, average_rating FROM institutions WHERE address = $1`, institution).
+		Scan(&rating.RatingCount, &rating.AverageRating)
+	if err != nil {
+		return nil, InstitutionRating{}, err
+	}
+	return reviews, rating, nil
 }
 
 type Grant struct {
@@ -582,13 +855,15 @@ type DueTerm struct {
 }
 
 type Activity struct {
-	Ledger   int64           `json:"ledger"`
-	TxHash   string          `json:"tx_hash"`
-	Contract string          `json:"contract"`
-	Event    string          `json:"event"`
-	Payload  json.RawMessage `json:"payload"`
-	SeenAt   time.Time       `json:"seen_at"`
-	EventXDR *string         `json:"event_xdr,omitempty"`
+	EventID        string          `json:"event_id,omitempty"`
+	Ledger         int64           `json:"ledger"`
+	LedgerClosedAt *time.Time      `json:"ledger_closed_at,omitempty"`
+	TxHash         string          `json:"tx_hash"`
+	Contract       string          `json:"contract"`
+	Event          string          `json:"event"`
+	Payload        json.RawMessage `json:"payload"`
+	SeenAt         time.Time       `json:"seen_at"`
+	EventXDR       *string         `json:"event_xdr,omitempty"`
 }
 
 type Stats struct {
@@ -881,7 +1156,7 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT ledger, tx_hash, contract, event, payload, seen_at, event_xdr
+		SELECT event_id, ledger, ledger_closed_at, tx_hash, contract, event, payload, seen_at, event_xdr
 		FROM activity ORDER BY ledger DESC, seen_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -890,7 +1165,32 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 	var out []Activity
 	for rows.Next() {
 		var a Activity
-		if err := rows.Scan(&a.Ledger, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt, &a.EventXDR); err != nil {
+		if err := rows.Scan(&a.EventID, &a.Ledger, &a.LedgerClosedAt, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt, &a.EventXDR); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GrantActivity returns the audit events associated with one grant in chain
+// order. Older rows may not have event IDs or ledger close times; seen_at is
+// retained so callers can still display those observations.
+func (s *Store) GrantActivity(ctx context.Context, grantID int64) ([]Activity, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT event_id, ledger, ledger_closed_at, tx_hash, contract, event, payload, seen_at
+		FROM activity
+		WHERE payload->>'GrantID' = $1
+		ORDER BY ledger ASC, event_id ASC, seen_at ASC`,
+		fmt.Sprint(grantID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Activity
+	for rows.Next() {
+		var a Activity
+		if err := rows.Scan(&a.EventID, &a.Ledger, &a.LedgerClosedAt, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
