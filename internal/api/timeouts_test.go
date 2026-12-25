@@ -56,12 +56,12 @@ func TestSlowStoreReturnsGatewayTimeoutAndStopsWork(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out store operation did not stop")
 	}
-	var body map[string]string
+	var body map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if body["error"] != "request timed out" {
-		t.Errorf("error = %q, want request timed out", body["error"])
+	if msg, _ := body["error"].(string); msg != "request timed out" {
+		t.Errorf("error = %q, want request timed out", msg)
 	}
 }
 
