@@ -77,7 +77,10 @@ func TestAssembledHandlerSmoke(t *testing.T) {
 		if resp.StatusCode >= http.StatusInternalServerError {
 			t.Errorf("GET %s returned %d", target, resp.StatusCode)
 		}
-		if target != "/api/activity/stream" {
+		// Server-Sent Events endpoints (any version prefix) are open-ended, so
+		// reading the body to completion would block forever; probing the
+		// status is enough here.
+		if !strings.Contains(target, "/stream") {
 			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 				t.Errorf("read GET %s response: %v", target, err)
 			}
