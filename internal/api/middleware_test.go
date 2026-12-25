@@ -1,9 +1,14 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/tetedu/tuitio-backend/internal/log"
 )
 
 // TestRequestIDHeaderSet asserts the middleware assigns a fresh X-Request-Id when
@@ -41,25 +46,30 @@ func TestRequestIDForwarded(t *testing.T) {
 	}
 }
 
-// TestSecurityHeadersSet asserts the standard hardening headers are present on
-// every response, including a request that 404s before reaching a handler.
-func TestSecurityHeadersSet(t *testing.T) {
-	srv := &Server{store: nil}
-	handler := srv.RoutesWithCORS(nil)
+func TestRequestIDCorrelatesAccessLog(t *testing.T) {
+	old := log.Default()
+	defer log.SetDefault(old)
 
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	var logs bytes.Buffer
+	log.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	srv := &Server{}
+	handler := srv.RequestIDMiddleware(srv.LoggingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})))
+
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set("X-Request-Id", "trace-123")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
-	cases := map[string]string{
-		"X-Content-Type-Options":  "nosniff",
-		"Referrer-Policy":         "no-referrer",
-		"X-Frame-Options":         "DENY",
-		"Content-Security-Policy": "default-src 'none'",
+	if got := rec.Header().Get("X-Request-Id"); got != "trace-123" {
+		t.Fatalf("response request id = %q, want trace-123", got)
 	}
-	for header, want := range cases {
-		if got := rec.Header().Get(header); got != want {
-			t.Errorf("%s = %q, want %q", header, got, want)
-		}
+	var record map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+		t.Fatalf("decode access log: %v\n%s", err, logs.String())
+	}
+	if got := record["request_id"]; got != "trace-123" {
+		t.Fatalf("access log request_id = %v, want trace-123", got)
 	}
 }

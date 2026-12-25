@@ -123,6 +123,9 @@ func DecodeActivityCursor(s string) (int64, time.Time, error) {
 // row (rows[limit]) is dropped — the cursor must point at the boundary the
 // client actually saw, not the hidden lookahead, or a row gets skipped.
 func nextCursorFromOverflow[T any](rows []T, limit int, encode func(T) string) (out []T, next string) {
+	if rows == nil {
+		rows = []T{}
+	}
 	if len(rows) > limit {
 		out = rows[:limit]
 		next = encode(rows[limit-1])

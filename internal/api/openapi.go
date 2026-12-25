@@ -1,12 +1,38 @@
 package api
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 // openAPISpec returns the OpenAPI 3.1 description of every route served by
 // Routes. It is built in Go (rather than committed as a static file) so the
 // route-coverage test in openapi_test.go can compare it against the live mux
 // and fail if the two drift.
 func openAPISpec() map[string]any {
+	paths := openAPIPaths()
+	// Every /api/ route requires one of the two credentials (authentication is
+	// on by default). The spec records both so a generated client can offer them.
+	for path, item := range paths {
+		if !strings.HasPrefix(path, "/api/") {
+			continue
+		}
+		pathItem, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		op, ok := pathItem["get"].(map[string]any)
+		if !ok {
+			continue
+		}
+		op["security"] = []map[string]any{
+			{"bearerAuth": []string{}},
+			{"apiKeyAuth": []string{}},
+		}
+		if responses, ok := op["responses"].(map[string]any); ok {
+			responses["401"] = problemResponse()
+		}
+	}
 	return map[string]any{
 		"openapi": "3.1.0",
 		"info": map[string]any{
@@ -17,8 +43,24 @@ func openAPISpec() map[string]any {
 		"servers": []map[string]any{
 			{"url": "/", "description": "This service"},
 		},
-		"paths":      openAPIPaths(),
-		"components": map[string]any{"schemas": openAPISchemas()},
+		"paths": paths,
+		"components": map[string]any{
+			"schemas": openAPISchemas(),
+			"securitySchemes": map[string]any{
+				"bearerAuth": map[string]any{
+					"type":         "http",
+					"scheme":       "bearer",
+					"bearerFormat": "JWT",
+					"description":  "RS256 JWT verified against the configured JWKS endpoint.",
+				},
+				"apiKeyAuth": map[string]any{
+					"type":        "apiKey",
+					"in":          "header",
+					"name":        "X-API-Key",
+					"description": "API key looked up in the api_keys table.",
+				},
+			},
+		},
 	}
 }
 
@@ -55,10 +97,8 @@ func openAPIPaths() map[string]any {
 			"get": map[string]any{
 				"summary":     "List all registered institutions",
 				"operationId": "listInstitutions",
-				"responses": map[string]any{
-					"200": responseRef("Institutions"),
-					"504": errorResponse(),
-				},
+				"parameters":  paginationParams(),
+				"responses":   map[string]any{"200": responseRef("InstitutionPage"), "400": errorResponse(), "504": errorResponse()},
 			},
 		},
 		"/api/institutions/{address}": map[string]any{
@@ -85,20 +125,37 @@ func openAPIPaths() map[string]any {
 				},
 			},
 		},
-		"/api/institutions/{address}/grants": map[string]any{
+		"/api/institutions/{address}/reviews": map[string]any{
 			"get": map[string]any{
-				"summary":     "List the grants of one institution",
-				"operationId": "listInstitutionGrants",
-				"parameters": []map[string]any{
-					pathParam("address", "Stellar account address of the institution"),
-					queryParam("status", "Filter by grant status (e.g. active)"),
-					queryParam("limit", "Page size (default 50, max 200)"),
-					queryParam("cursor", "Opaque cursor from a previous page's next_cursor"),
-				},
+				"summary":     "List reviews and cached rating for an institution",
+				"operationId": "listInstitutionReviews",
+				"parameters":  []map[string]any{pathParam("address", "Stellar account address of the institution")},
 				"responses": map[string]any{
-					"200": responseRef("GrantPage"),
-					"400": errorResponse(),
+					"200": map[string]any{"description": "Institution reviews and cached rating"},
 					"404": errorResponse(),
+				},
+			},
+			"post": map[string]any{
+				"summary":     "Submit a sponsor review",
+				"operationId": "submitInstitutionReview",
+				"parameters":  []map[string]any{pathParam("address", "Stellar account address of the institution")},
+				"responses": map[string]any{
+					"201": map[string]any{"description": "Review created"},
+					"400": errorResponse(),
+					"403": errorResponse(),
+					"409": errorResponse(),
+				},
+			},
+		},
+		"/api/reviews": map[string]any{
+			"post": map[string]any{
+				"summary":     "Submit an institution review",
+				"operationId": "submitReview",
+				"responses": map[string]any{
+					"201": map[string]any{"description": "Review created"},
+					"400": errorResponse(),
+					"403": errorResponse(),
+					"409": errorResponse(),
 				},
 			},
 		},
@@ -110,11 +167,10 @@ func openAPIPaths() map[string]any {
 					queryParam("sponsor", "Filter by sponsor Stellar address"),
 					queryParam("institution", "Filter by institution Stellar address"),
 					queryParam("status", "Filter by grant status (e.g. active)"),
+					pageLimitParam(),
+					queryParam("cursor", "Opaque cursor returned as next_cursor on the previous page"),
 				},
-				"responses": map[string]any{
-					"200": responseRef("Grants"),
-					"504": errorResponse(),
-				},
+				"responses": map[string]any{"200": responseRef("GrantPage"), "400": errorResponse(), "504": errorResponse()},
 			},
 		},
 		"/api/grants/due": map[string]any{
@@ -122,8 +178,8 @@ func openAPIPaths() map[string]any {
 				"summary":     "Settlement queue: terms releasable now",
 				"operationId": "listDueTerms",
 				"parameters": []map[string]any{
-					queryParam("as_of", "Unix timestamp to evaluate against (default: now)"),
-					queryParam("limit", "Maximum number of entries to return (default 50)"),
+					integerQueryParam("as_of", "Non-negative Unix timestamp to evaluate against (default: now)", map[string]any{"type": "integer", "format": "int64", "minimum": 0}),
+					pageLimitParam(),
 				},
 				"responses": map[string]any{
 					"200": responseRef("DueTerms"),
@@ -190,11 +246,8 @@ func openAPIPaths() map[string]any {
 			"get": map[string]any{
 				"summary":     "Recent indexed activity",
 				"operationId": "listActivity",
-				"parameters":  []map[string]any{queryParam("limit", "Maximum number of events to return (default 50)")},
-				"responses": map[string]any{
-					"200": responseRef("ActivityList"),
-					"504": errorResponse(),
-				},
+				"parameters":  paginationParams(),
+				"responses":   map[string]any{"200": responseRef("ActivityPage"), "400": errorResponse(), "504": errorResponse()},
 			},
 		},
 		"/api/activity/stream": map[string]any{
@@ -313,10 +366,20 @@ func openAPIPaths() map[string]any {
 func openAPISchemas() map[string]any {
 	str := func() map[string]any { return map[string]any{"type": "string"} }
 	integer := func() map[string]any { return map[string]any{"type": "integer"} }
+	integer64 := func() map[string]any { return map[string]any{"type": "integer", "format": "int64"} }
 	return map[string]any{
 		"Error": map[string]any{
 			"type":       "object",
 			"properties": map[string]any{"error": str()},
+		},
+		"Problem": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"type":   str(),
+				"title":  str(),
+				"status": integer(),
+				"detail": str(),
+			},
 		},
 		"Status": map[string]any{
 			"type":       "object",
@@ -327,8 +390,8 @@ func openAPISchemas() map[string]any {
 			"properties": map[string]any{
 				"status":        str(),
 				"reason":        str(),
-				"lag_ledgers":   integer(),
-				"stale_seconds": nullable("integer", ""),
+				"lag_ledgers":   integer64(),
+				"stale_seconds": nullable("integer", "int64"),
 			},
 		},
 		"ServiceDescriptor": map[string]any{
@@ -350,10 +413,10 @@ func openAPISchemas() map[string]any {
 				"name":          str(),
 				"country":       str(),
 				"status":        str(),
-				"registered_at": integer(),
+				"registered_at": integer64(),
 			},
 		},
-		"Institutions": arrayOf("Institution"),
+		"InstitutionPage": pageOf("Institution"),
 		"InstitutionStats": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -361,61 +424,54 @@ func openAPISchemas() map[string]any {
 				"grants_total":   integer(),
 				"terms_released": integer(),
 				"terms_refunded": integer(),
-				"total_released": integer(),
+				"total_released": integer64(),
 				"dispute_rate":   map[string]any{"type": "number"},
 			},
 		},
 		"Grant": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"grant_id":      integer(),
+				"grant_id":      integer64(),
 				"sponsor":       str(),
 				"beneficiary":   str(),
 				"institution":   str(),
 				"token":         str(),
-				"term_amount":   integer(),
+				"term_amount":   integer64(),
 				"terms_total":   integer(),
 				"next_term":     integer(),
 				"status":        str(),
-				"created_at":    integer(),
-				"locked_amount": integer(),
+				"created_at":    integer64(),
+				"locked_amount": integer64(),
 			},
 		},
-		"Grants": arrayOf("Grant"),
-		"GrantPage": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"items":       arrayOf("Grant"),
-				"next_cursor": str(),
-				"next_url":    str(),
-			},
-		},
+		"GrantPage": pageOf("Grant"),
 		"DueTerm": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"grant_id":      integer(),
+				"grant_id":      integer64(),
 				"term_index":    integer(),
-				"release_after": integer(),
+				"release_after": integer64(),
 				"institution":   str(),
-				"term_amount":   integer(),
+				"term_amount":   integer64(),
 				"token":         str(),
 			},
 		},
 		"DueTerms": map[string]any{
-			"type": "object",
+			"type":     "object",
+			"required": []string{"items", "as_of"},
 			"properties": map[string]any{
 				"items": arrayOf("DueTerm"),
-				"as_of": integer(),
+				"as_of": integer64(),
 			},
 		},
 		"Term": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"grant_id":      integer(),
+				"grant_id":      integer64(),
 				"term_index":    integer(),
 				"status":        str(),
-				"attested_at":   integer(),
-				"release_after": integer(),
+				"attested_at":   integer64(),
+				"release_after": integer64(),
 			},
 		},
 		"Terms": arrayOf("Term"),
@@ -459,13 +515,14 @@ func openAPISchemas() map[string]any {
 			"type": "object",
 			"properties": map[string]any{
 				"event_id":         str(),
-				"ledger":           integer(),
+				"ledger":           integer64(),
 				"ledger_closed_at": nullable("string", "date-time"),
 				"tx_hash":          str(),
 				"contract":         str(),
 				"event":            str(),
 				"payload":          map[string]any{},
 				"seen_at":          map[string]any{"type": "string", "format": "date-time"},
+				"event_xdr":        str(),
 			},
 		},
 		"ActivityList": arrayOf("Activity"),
@@ -517,6 +574,7 @@ func openAPISchemas() map[string]any {
 				"delivered_at":    nullable("string", "date-time"),
 			},
 		},
+		"ActivityPage": pageOf("Activity"),
 		"Stats": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -532,16 +590,16 @@ func openAPISchemas() map[string]any {
 		"IndexerStatus": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"cursor_ledger":          integer(),
-				"chain_tip":              integer(),
-				"lag_ledgers":            integer(),
+				"cursor_ledger":          integer64(),
+				"chain_tip":              integer64(),
+				"lag_ledgers":            integer64(),
 				"updated_at":             nullable("string", "date-time"),
-				"stale_seconds":          nullable("integer", ""),
-				"last_gap_from":          nullable("integer", ""),
-				"last_gap_to":            nullable("integer", ""),
+				"stale_seconds":          nullable("integer", "int64"),
+				"last_gap_from":          nullable("integer", "int64"),
+				"last_gap_to":            nullable("integer", "int64"),
 				"last_gap_at":            nullable("string", "date-time"),
 				"last_reconcile_at":      nullable("string", "date-time"),
-				"last_reconcile_repairs": nullable("integer", ""),
+				"last_reconcile_repairs": nullable("integer", "int64"),
 			},
 		},
 	}
@@ -553,6 +611,19 @@ func responseRef(ref string) map[string]any {
 		"content": map[string]any{
 			"application/json": map[string]any{
 				"schema": map[string]any{"$ref": "#/components/schemas/" + ref},
+			},
+		},
+	}
+}
+
+// problemResponse documents the application/problem+json body returned for a
+// rejected credential.
+func problemResponse() map[string]any {
+	return map[string]any{
+		"description": "Authentication required or credentials rejected",
+		"content": map[string]any{
+			"application/problem+json": map[string]any{
+				"schema": map[string]any{"$ref": "#/components/schemas/Problem"},
 			},
 		},
 	}
@@ -579,13 +650,52 @@ func queryParam(name, desc string) map[string]any {
 	}
 }
 
+func paginationParams() []map[string]any {
+	return []map[string]any{
+		pageLimitParam(),
+		queryParam("cursor", "Opaque cursor returned as next_cursor on the previous page"),
+	}
+}
+
+func pageLimitParam() map[string]any {
+	return integerQueryParam("limit", "Page size (default 50, maximum 200)", map[string]any{
+		"type": "integer", "default": 50, "minimum": 1, "maximum": 200,
+	})
+}
+
+func integerQueryParam(name, desc string, schema map[string]any) map[string]any {
+	return map[string]any{
+		"name":        name,
+		"in":          "query",
+		"required":    false,
+		"description": desc,
+		"schema":      schema,
+	}
+}
+
 func pathParam(name, desc string) map[string]any {
+	schema := map[string]any{"type": "string"}
+	if name == "id" {
+		schema = map[string]any{"type": "integer", "format": "int64", "minimum": 0}
+	}
 	return map[string]any{
 		"name":        name,
 		"in":          "path",
 		"required":    true,
 		"description": desc,
-		"schema":      map[string]any{"type": "string"},
+		"schema":      schema,
+	}
+}
+
+func pageOf(ref string) map[string]any {
+	return map[string]any{
+		"type":     "object",
+		"required": []string{"items", "next_cursor", "next_url"},
+		"properties": map[string]any{
+			"items":       arrayOf(ref),
+			"next_cursor": map[string]any{"type": "string"},
+			"next_url":    map[string]any{"type": "string", "format": "uri-reference"},
+		},
 	}
 }
 
@@ -598,11 +708,11 @@ func arrayOf(ref string) map[string]any {
 
 // nullable returns a 3.1-style nullable type (a union with null).
 func nullable(t, format string) map[string]any {
-	m := map[string]any{"type": []any{t, "null"}}
+	value := map[string]any{"type": t}
 	if format != "" {
-		m["format"] = format
+		value["format"] = format
 	}
-	return m
+	return map[string]any{"anyOf": []any{value, map[string]any{"type": "null"}}}
 }
 
 // openapi serves the OpenAPI 3.1 document at GET /openapi.json.

@@ -107,7 +107,7 @@ func TestRequestBodyLimitPreservesAcceptedBody(t *testing.T) {
 
 func TestActivityStreamExemptFromWriteAndRequestTimeouts(t *testing.T) {
 	broker := activity.NewBroker(4)
-	apiServer := New(nil).SetActivityBroker(broker).WithRequestTimeout(20 * time.Millisecond)
+	apiServer := New(nil).WithoutAuth().SetActivityBroker(broker).WithRequestTimeout(20 * time.Millisecond)
 	server := httptest.NewUnstartedServer(apiServer.RoutesWithCORS(nil))
 	server.Config.WriteTimeout = 80 * time.Millisecond
 	server.Start()

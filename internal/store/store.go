@@ -7,12 +7,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -109,6 +111,13 @@ func retryUntil(ctx context.Context, maxWait, initialBackoff, maxBackoff time.Du
 
 func (s *Store) Close() { s.pool.Close() }
 
+// ConnectionPoolStats returns the number of acquired and configured maximum
+// database connections.
+func (s *Store) ConnectionPoolStats() (acquired, maximum int32) {
+	stats := s.pool.Stat()
+	return stats.AcquiredConns(), stats.MaxConns()
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, schema)
 	return err
@@ -137,6 +146,8 @@ CREATE TABLE IF NOT EXISTS institutions (
     status        TEXT NOT NULL DEFAULT 'pending',
     registered_at BIGINT NOT NULL DEFAULT 0
 );
+ALTER TABLE institutions ADD COLUMN IF NOT EXISTS average_rating NUMERIC(3,2);
+ALTER TABLE institutions ADD COLUMN IF NOT EXISTS rating_count INT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS grants (
     grant_id     BIGINT PRIMARY KEY,
@@ -150,6 +161,11 @@ CREATE TABLE IF NOT EXISTS grants (
     status       TEXT NOT NULL DEFAULT 'active',
     created_at   BIGINT NOT NULL
 );
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'grants_institution_fkey' AND conrelid = 'grants'::regclass) THEN
+        ALTER TABLE grants ADD CONSTRAINT grants_institution_fkey FOREIGN KEY (institution) REFERENCES institutions(address);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS terms (
     grant_id      BIGINT NOT NULL,
@@ -158,6 +174,84 @@ CREATE TABLE IF NOT EXISTS terms (
     attested_at   BIGINT NOT NULL DEFAULT 0,
     release_after BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (grant_id, term_index)
+);
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'terms_grant_id_fkey' AND conrelid = 'terms'::regclass) THEN
+        ALTER TABLE terms ADD CONSTRAINT terms_grant_id_fkey FOREIGN KEY (grant_id) REFERENCES grants(grant_id) ON DELETE CASCADE;
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS reviews (
+    id          BIGSERIAL PRIMARY KEY,
+    sponsor     TEXT NOT NULL,
+    institution TEXT NOT NULL REFERENCES institutions(address) ON DELETE CASCADE,
+    grant_id    BIGINT NOT NULL REFERENCES grants(grant_id) ON DELETE CASCADE,
+    rating      SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    review_text TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (sponsor, institution)
+);
+
+ALTER TABLE institutions DROP CONSTRAINT IF EXISTS institutions_status_check;
+ALTER TABLE institutions ADD CONSTRAINT institutions_status_check CHECK (status IN ('pending', 'verified', 'suspended'));
+ALTER TABLE institutions DROP CONSTRAINT IF EXISTS institutions_registered_at_check;
+ALTER TABLE institutions ADD CONSTRAINT institutions_registered_at_check CHECK (registered_at >= 0);
+ALTER TABLE institutions DROP CONSTRAINT IF EXISTS institutions_rating_count_check;
+ALTER TABLE institutions ADD CONSTRAINT institutions_rating_count_check CHECK (rating_count >= 0);
+
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_status_check;
+ALTER TABLE grants ADD CONSTRAINT grants_status_check CHECK (status IN ('active', 'completed', 'cancelled'));
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_term_amount_check;
+ALTER TABLE grants ADD CONSTRAINT grants_term_amount_check CHECK (term_amount >= 0);
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_terms_total_check;
+ALTER TABLE grants ADD CONSTRAINT grants_terms_total_check CHECK (terms_total > 0);
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_next_term_check;
+ALTER TABLE grants ADD CONSTRAINT grants_next_term_check CHECK (next_term >= 0 AND next_term <= terms_total);
+ALTER TABLE grants DROP CONSTRAINT IF EXISTS grants_created_at_check;
+ALTER TABLE grants ADD CONSTRAINT grants_created_at_check CHECK (created_at >= 0);
+
+ALTER TABLE terms DROP CONSTRAINT IF EXISTS terms_status_check;
+ALTER TABLE terms ADD CONSTRAINT terms_status_check CHECK (status IN ('pending', 'attested', 'released', 'disputed', 'refunded'));
+ALTER TABLE terms DROP CONSTRAINT IF EXISTS terms_term_index_check;
+ALTER TABLE terms ADD CONSTRAINT terms_term_index_check CHECK (term_index >= 0);
+ALTER TABLE terms DROP CONSTRAINT IF EXISTS terms_attested_at_check;
+ALTER TABLE terms ADD CONSTRAINT terms_attested_at_check CHECK (attested_at >= 0);
+ALTER TABLE terms DROP CONSTRAINT IF EXISTS terms_release_after_check;
+ALTER TABLE terms ADD CONSTRAINT terms_release_after_check CHECK (release_after >= 0);
+
+CREATE OR REPLACE FUNCTION refresh_institution_rating(target_institution TEXT)
+RETURNS VOID LANGUAGE sql AS $$
+    UPDATE institutions
+    SET average_rating = (SELECT AVG(r.rating)::NUMERIC(3,2) FROM reviews r WHERE r.institution = target_institution),
+        rating_count = (SELECT COUNT(*)::INT FROM reviews r WHERE r.institution = target_institution)
+    WHERE address = target_institution;
+$$;
+
+CREATE OR REPLACE FUNCTION reviews_refresh_rating()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        PERFORM refresh_institution_rating(OLD.institution);
+    ELSE
+        PERFORM refresh_institution_rating(NEW.institution);
+        IF TG_OP = 'UPDATE' AND OLD.institution IS DISTINCT FROM NEW.institution THEN
+            PERFORM refresh_institution_rating(OLD.institution);
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS reviews_refresh_rating ON reviews;
+CREATE TRIGGER reviews_refresh_rating
+AFTER INSERT OR UPDATE OR DELETE ON reviews
+FOR EACH ROW EXECUTE FUNCTION reviews_refresh_rating();
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_hash   TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS activity (
@@ -539,6 +633,97 @@ type Institution struct {
 	Country      string `json:"country"`
 	Status       string `json:"status"`
 	RegisteredAt int64  `json:"registered_at"`
+}
+
+type Review struct {
+	ID          int64     `json:"id"`
+	Sponsor     string    `json:"sponsor"`
+	Institution string    `json:"institution"`
+	GrantID     int64     `json:"grant_id"`
+	Rating      int       `json:"rating"`
+	Text        string    `json:"text"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type InstitutionRating struct {
+	Institution   string   `json:"institution"`
+	AverageRating *float64 `json:"average_rating"`
+	RatingCount   int      `json:"rating_count"`
+}
+
+var (
+	ErrNoCompletedGrant = fmt.Errorf("no completed grant for sponsor and institution")
+	ErrReviewExists     = fmt.Errorf("review already exists")
+)
+
+func (s *Store) SubmitReview(ctx context.Context, institution, sponsor string, rating int, text string) (Review, error) {
+	var review Review
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return review, err
+	}
+	defer tx.Rollback(ctx)
+
+	var grantID int64
+	err = tx.QueryRow(ctx, `
+		SELECT grant_id FROM grants
+		WHERE sponsor = $1 AND institution = $2 AND status = 'completed'
+		ORDER BY grant_id DESC LIMIT 1`, sponsor, institution).Scan(&grantID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return review, ErrNoCompletedGrant
+	}
+	if err != nil {
+		return review, err
+	}
+
+	err = tx.QueryRow(ctx, `
+		INSERT INTO reviews (sponsor, institution, grant_id, rating, review_text)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, created_at`, sponsor, institution, grantID, rating, text).
+		Scan(&review.ID, &review.CreatedAt)
+	if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23505" {
+		return review, ErrReviewExists
+	}
+	if err != nil {
+		return review, err
+	}
+	review.Sponsor = sponsor
+	review.Institution = institution
+	review.GrantID = grantID
+	review.Rating = rating
+	review.Text = text
+	return review, tx.Commit(ctx)
+}
+
+func (s *Store) InstitutionReviews(ctx context.Context, institution string) ([]Review, InstitutionRating, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, sponsor, institution, grant_id, rating, review_text, created_at
+		FROM reviews WHERE institution = $1 ORDER BY created_at DESC, id DESC`, institution)
+	if err != nil {
+		return nil, InstitutionRating{}, err
+	}
+	defer rows.Close()
+	reviews := []Review{}
+	for rows.Next() {
+		var r Review
+		if err := rows.Scan(&r.ID, &r.Sponsor, &r.Institution, &r.GrantID, &r.Rating, &r.Text, &r.CreatedAt); err != nil {
+			return nil, InstitutionRating{}, err
+		}
+		reviews = append(reviews, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, InstitutionRating{}, err
+	}
+
+	var rating InstitutionRating
+	rating.Institution = institution
+	err = s.pool.QueryRow(ctx, `
+		SELECT rating_count, average_rating FROM institutions WHERE address = $1`, institution).
+		Scan(&rating.RatingCount, &rating.AverageRating)
+	if err != nil {
+		return nil, InstitutionRating{}, err
+	}
+	return reviews, rating, nil
 }
 
 type Grant struct {

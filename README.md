@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/tetedu/tuitio-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/tetedu/tuitio-backend/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Go Version](https://img.shields.io/badge/go-1.25-00add8)](go.mod)
+[![Go Version](https://img.shields.io/badge/go-1.26-00add8)](go.mod)
 
 **Live demo:** <https://tuitio-frontend.vercel.app> (Stellar testnet, Freighter wallet)
 
@@ -51,6 +51,36 @@ them into a Postgres read model the frontend can query.
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
 | `GET /openapi.json` | OpenAPI 3.1 description of every route above; a drift test keeps it in sync |
 | `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request-duration histogram) |
+
+## Client SDKs
+
+TypeScript and Go clients are generated from the published OpenAPI 3.1 document
+using [OpenAPI Generator](https://openapi-generator.tech/). The
+[Client SDKs workflow](.github/workflows/sdk.yml) validates both generated
+clients on API, SDK, and workflow changes. Publishing a GitHub Release
+publishes `tuitio-backend-sdk` to npm and creates a versioned Go module tag.
+
+```sh
+npm install tuitio-backend-sdk
+go get github.com/tetedu/tuitio-backend/sdk/go@v0.1.0
+```
+
+Each generated package includes a usage example in its README. Configure the
+repository `NPM_TOKEN` secret before publishing a release; the source spec URL
+can be overridden with the `OPENAPI_SPEC_URL` repository variable. Publish a
+release after the corresponding API deployment so both SDKs use the current
+published specification. The Go module uses subdirectory tags in the form
+`sdk/go/vX.Y.Z`.
+
+For self-hosted performance guidance, see the
+[performance tuning guide](docs/performance-tuning.md).
+For common setup and runtime errors, see the
+[troubleshooting guide](docs/troubleshooting.md).
+The [database data model](docs/data-model.md) documents tables, constraints,
+indexes, and logical relationships.
+
+See [CHANGELOG.md](CHANGELOG.md) for API versions, compatibility notes, and
+migration guidance.
 
 ### List pagination
 
@@ -109,7 +139,7 @@ curl -N 'localhost:8080/api/subscriptions/stream?address=GWATCHER'  # SSE delive
 testnet indexer and the API, so you can exercise the real endpoints:
 
 ```bash
-go run ./cmd/devstack                 # API on :8080
+go run ./cmd/devstack                 # API on :8080 (auth off for local use)
 curl -s localhost:8080/api/stats      # protocol counters
 curl -s localhost:8080/openapi.json   # the full, drift-tested API contract
 ```
@@ -209,9 +239,13 @@ connected clients can continue receiving events.
 
 ## Configuration
 
+Prometheus metrics are exposed at `GET /metrics` in text format (indexer cursor/chain-tip/lag gauges, event/RPC/retention counters, and a request-duration histogram labelled by route pattern); no configuration is required to enable them.
+
 See [.env.example](.env.example): `DATABASE_URL`, `SOROBAN_RPC_URL`,
 `REGISTRY_CONTRACT`, `ESCROW_CONTRACT`, `START_LEDGER` (0 = start at chain
-tip; set below the first tracked event to backfill), `POLL_SECONDS`, `PORT`,
+tip; set below the first tracked event to backfill), `INDEXER_ENABLED` (default
+true; disable on a canary instance sharing the stable database),
+`POLL_SECONDS`, `PORT`,
 `CACHE_MAX_AGE` (seconds of `Cache-Control` on `/api/*` GET responses, which
 also carry an `ETag` so conditional requests get `304`; `/healthz` and
 `/api/indexer` are always `no-store`), `READINESS_MAX_STALE_SECONDS` (how long
@@ -219,13 +253,102 @@ the indexer may go without advancing before `/readyz` reports not-ready,
 default 120), `DB_CONNECT_MAX_WAIT_SECONDS` (how long to retry the initial
 database connection on boot before exiting, so a database that is still waking
 or was just recreated does not crash-loop the service; default 60, 0 to fail
-fast).
+fast), `LOG_FORMAT` (JSON by default; set to `text` for human-readable output),
+`LOG_LEVEL` (`debug`, `info`, `warn`, or `error`; defaults to `info`),
+`AUTH_ENABLED` (require credentials on `/api/*`; default `true`),
+`AUTH_JWKS_URL` (RS256 signing keys; leave empty to accept API keys only),
+`AUTH_ISSUER` and `AUTH_AUDIENCE` (optional JWT claim checks).
+
+### Authentication
+
+`/api/*` requires credentials by default. A request must send either an
+`Authorization: Bearer <JWT>` header with an RS256 token signed by a key in
+`AUTH_JWKS_URL`, or an `X-API-Key` header whose key is active in the
+`api_keys` table. A missing or invalid credential gets `401` with an
+`application/problem+json` body. The root descriptor, probes, `/openapi.json`
+and `/metrics` stay public. Register a key (only its SHA-256 digest is stored)
+with `store.AddAPIKey`, and disable it with `store.RevokeAPIKey`.
+
+Set `AUTH_ENABLED=false` only for local development or a deliberately public
+instance. `cmd/devstack` runs with authentication off so the quick-start `curl`
+commands work without a key. A deployed instance that keeps the default needs
+an API key or `AUTH_JWKS_URL` before clients can call `/api/*`.
 
 ## Deployment
 
 A Render blueprint is included ([render.yaml](render.yaml)): web service from
 the Dockerfile plus a co-located Postgres, wired with the internal connection
-string.
+string. It also declares the canary reverse proxy and every application
+environment variable. The proxy's stable upstream is wired to the API service
+over Render's private network; the canary upstream defaults to empty. Set
+`CANARY_UPSTREAM_URL` in the proxy service's `envVars` when a candidate is
+available. Add custom DNS names to the proxy service's `domains` list in
+[render.yaml](render.yaml).
+
+### Spin up a new Render environment
+
+1. In Render, create a Blueprint from this repository and sync
+   [render.yaml](render.yaml). The blueprint creates the API, the canary proxy,
+   and Postgres, and wires the private database URL into the API.
+2. Set `ALLOWED_ORIGINS` on the API to the browser frontend's origin if needed.
+   `START_LEDGER=0` starts at the current Soroban tip; set it to an earlier
+   ledger to backfill.
+3. If using a custom API hostname, add it to the proxy's `domains` list in
+   `render.yaml`, sync again, then create the DNS records Render displays.
+4. Point API clients to the proxy's public URL. Set `CANARY_UPSTREAM_URL` in
+   the proxy's environment variables only when a candidate API deployment is
+   ready.
+
+Keep the API and database in the same Render region. The default free Postgres
+plan expires after 30 days; choose a paid plan for a persistent environment.
+
+### Terraform alternative
+
+The equivalent Terraform module is in [terraform/render/](terraform/render/).
+It manages the API service, Postgres, proxy, environment variables, and
+optional custom domains using the official Render provider. See its
+[README](terraform/render/README.md) for credentials and `terraform apply`
+instructions. The provider currently requires a paid web-service plan; the
+module defaults to `starter` and a free database to mirror the Render
+blueprint's database tier.
+
+For operational diagnosis and recovery, see the
+[backend incident response runbook](docs/ops/runbook.md).
+
+### Canary releases
+
+Render preview environments deploy a separate copy of a service but do not
+split production traffic between that copy and the stable deployment. For
+traffic splitting, the blueprint provides a separate `tuitio-canary-proxy`
+service. It receives the stable API's private hostname and port automatically.
+Set `CANARY_UPSTREAM_URL` to the candidate deployment's `http://` or `https://`
+URL when one is available. Configure the frontend or other API clients to use
+the proxy's public URL.
+
+The proxy sends the configured percentage of requests to the canary only after
+the stable deployment has handled at least `CANARY_MIN_REQUESTS` requests.
+It compares rolling 5xx rates over `CANARY_ERROR_WINDOW`; if the canary rate
+exceeds the stable rate by more than `CANARY_ERROR_RATE_TOLERANCE`, it
+permanently stops routing to the canary until the proxy is restarted or
+reconfigured. This rolls traffic back to stable automatically; it does not
+revert or delete the candidate deployment. Check `/canary/status` on the proxy
+to see rollout state and observed rates. Setting `CANARY_TRAFFIC_PERCENT=0`
+disables canary routing. The default error-rate tolerance is zero; increase it
+only if you intentionally want to allow a canary error rate above baseline.
+
+The proxy has its own Dockerfile and Render service so the existing API
+container and deployment remain unchanged. Keep both API deployments connected
+to the same database, and set `INDEXER_ENABLED=false` on the candidate
+deployment so only stable runs the indexer.
+
+Prometheus alert rules and Grafana Cloud/PagerDuty notification setup are
+documented in [Monitoring and alerts](docs/monitoring.md).
+
+Structured log fields, request/event correlation, and Datadog, Loki, and
+CloudWatch query examples are documented in [Logging](docs/logging.md).
+
+For the one-click Render rollback workflow, required GitHub settings, and
+dashboard rollback steps, see [Deployment rollback](docs/rollback.md).
 
 The demo runs on Render's free tier, which spins the service down after about
 15 minutes of inactivity, so the first request afterwards pays a cold start. A

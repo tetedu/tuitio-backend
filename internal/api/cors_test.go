@@ -24,6 +24,9 @@ func TestCORSAllowsConfiguredOrigin(t *testing.T) {
 	if rec.Header().Get("Vary") != "Origin" {
 		t.Errorf("missing Vary: Origin")
 	}
+	if got := rec.Header().Get("Access-Control-Expose-Headers"); got != "X-Request-Id" {
+		t.Errorf("expose-headers = %q, want X-Request-Id", got)
+	}
 }
 
 func TestCORSPreflightAllowedOrigin(t *testing.T) {
