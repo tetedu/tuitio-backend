@@ -47,6 +47,22 @@ func (s *Server) RequestIDMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// SecurityHeadersMiddleware sets a standard set of hardening headers on every
+// response so a browser client gets safe defaults even if it never checks
+// them. These are static across the whole API (there is no inline script or
+// cross-origin embedding to special-case), so one shared set covers every
+// route.
+func (s *Server) SecurityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Content-Security-Policy", "default-src 'none'")
+		next.ServeHTTP(w, r)
+	})
+}
+
 // LoggingMiddleware emits one structured line per request carrying the request
 // id, method, path, status, and duration. Successful requests are sampled at
 // s.accessLogSampleRate to cap log volume under polling load on the free
