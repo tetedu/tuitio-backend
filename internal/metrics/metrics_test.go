@@ -120,6 +120,22 @@ func TestRecordIndexerProgressSetsLag(t *testing.T) {
 	}
 }
 
+func TestRecordDatabasePoolExportsPressure(t *testing.T) {
+	RecordDatabasePool("primary", 4, 3, 1, 4, 1, 2, 1500*time.Millisecond)
+	body := scrape(t, mustServer(t))
+	for _, want := range []string{
+		`tuitio_db_pool_max_connections{pool="primary"} 4`,
+		`tuitio_db_pool_acquired_connections{pool="primary"} 3`,
+		`tuitio_db_pool_available_connections{pool="primary"} 1`,
+		`tuitio_db_pool_empty_acquires{pool="primary"} 2`,
+		`tuitio_db_pool_acquire_wait_seconds{pool="primary"} 1.5`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics output missing %q\n---\n%s", want, body)
+		}
+	}
+}
+
 // TestGoRuntimeCollectorsExposed asserts the Go runtime and process
 // collectors are registered on Registry, so goroutine counts and GC stats
 // show up on the same scrape as the app's own gauges.

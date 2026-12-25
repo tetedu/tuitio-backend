@@ -19,12 +19,13 @@ import (
 // one transaction, and every write is idempotent, so a replay after a crash
 // converges to the same state.
 type Indexer struct {
-	rpc         *rpc.Client
-	store       *store.Store
-	contracts   []string
-	poll        time.Duration
-	startLedger uint32
-	broker      *activity.Broker
+	rpc             *rpc.Client
+	store           *store.Store
+	contracts       []string
+	poll            time.Duration
+	startLedger     uint32
+	broker          *activity.Broker
+	invalidateCache func(...string)
 	// onGap, if set, is invoked right after a skipped-history gap is detected
 	// and recorded. It is the natural trigger for a reconciliation pass. The
 	// indexer never blocks on it: handlers should return quickly (e.g. fire a
@@ -40,6 +41,12 @@ func New(client *rpc.Client, st *store.Store, contracts []string, poll time.Dura
 // indexer records is also published to subscribers of GET /api/activity/stream.
 func (ix *Indexer) SetBroker(b *activity.Broker) {
 	ix.broker = b
+}
+
+// SetCacheInvalidator attaches the API's response-cache invalidator. It is
+// called after indexed read-model data is committed.
+func (ix *Indexer) SetCacheInvalidator(invalidate func(...string)) {
+	ix.invalidateCache = invalidate
 }
 
 // SetGapHandler registers a callback invoked when the indexer has to skip
@@ -175,6 +182,9 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			slog.Default().ErrorContext(ctx, "indexer apply events", "ledger", maxLedger, "count", len(applied), "error", err)
 			return
 		}
+		if ix.invalidateCache != nil {
+			ix.invalidateCache(resourcesForApplied(applied)...)
+		}
 		if err := ix.store.RecordProgress(ctx, maxLedger, int64(latest)); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record progress", "error", err)
 		}
@@ -190,6 +200,27 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 		}
 		// Full page: keep paging from past the highest ledger seen.
 	}
+}
+
+func resourcesForApplied(events []store.Applied) []string {
+	resources := make(map[string]struct{})
+	for _, event := range events {
+		switch event.Event {
+		case "institution_registered", "institution_verified", "institution_suspended", "payout_updated":
+			resources["institutions"] = struct{}{}
+			resources["stats"] = struct{}{}
+			resources["institution-stats"] = struct{}{}
+		case "grant_created", "term_attested", "term_released", "term_disputed", "dispute_resolved", "term_refunded", "grant_cancelled":
+			resources["grants"] = struct{}{}
+			resources["stats"] = struct{}{}
+			resources["institution-stats"] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(resources))
+	for resource := range resources {
+		out = append(out, resource)
+	}
+	return out
 }
 
 // decodeEvent turns a raw RPC event into a store write (or nil for the
@@ -317,6 +348,9 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded, ev.Value); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
+		}
+		if ix.invalidateCache != nil {
+			ix.invalidateCache("activity")
 		}
 		if ix.broker != nil {
 			if raw, mErr := json.Marshal(decoded); mErr == nil {

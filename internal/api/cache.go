@@ -6,31 +6,109 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
-// defaultCacheMaxAge is the Cache-Control lifetime applied to /api/* GET
-// responses when no explicit max-age is configured.
-const defaultCacheMaxAge = 5
+const (
+	defaultCacheMaxAge = 5
+	defaultResponseTTL = 2 * time.Second
+	maxResponseEntries = 1024
+)
 
-// cacheMiddleware adds short-lived caching headers with ETag validation to
-// GET responses under /api/. The frontend polls these endpoints after every
-// transaction; without validators every poll recomputes and re-sends the
-// full payload even when nothing changed.
-//
-// /healthz and /api/indexer are deliberately excluded and pinned to
-// no-store: a stale "ok" hides an outage, and a stale lag number hides a
-// stalled indexer.
+type cachedResponse struct {
+	body        []byte
+	contentType string
+	etag        string
+	expiresAt   time.Time
+	resources   []string
+}
+
+type responseCache struct {
+	mu      sync.Mutex
+	entries map[string]cachedResponse
+}
+
+func newResponseCache() *responseCache {
+	return &responseCache{entries: make(map[string]cachedResponse)}
+}
+
+func (c *responseCache) get(key string, now time.Time) (cachedResponse, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if ok && !now.Before(entry.expiresAt) {
+		delete(c.entries, key)
+		return cachedResponse{}, false
+	}
+	return entry, ok
+}
+
+func (c *responseCache) put(key string, entry cachedResponse, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, cached := range c.entries {
+		if !now.Before(cached.expiresAt) {
+			delete(c.entries, k)
+		}
+	}
+	if len(c.entries) >= maxResponseEntries {
+		var oldestKey string
+		var oldest time.Time
+		for k, cached := range c.entries {
+			if oldestKey == "" || cached.expiresAt.Before(oldest) {
+				oldestKey, oldest = k, cached.expiresAt
+			}
+		}
+		delete(c.entries, oldestKey)
+	}
+	c.entries[key] = entry
+}
+
+func (c *responseCache) invalidate(resources ...string) {
+	if len(resources) == 0 {
+		return
+	}
+	changed := make(map[string]struct{}, len(resources))
+	for _, resource := range resources {
+		changed[resource] = struct{}{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, entry := range c.entries {
+		for _, resource := range entry.resources {
+			if _, ok := changed[resource]; ok {
+				delete(c.entries, key)
+				break
+			}
+		}
+	}
+}
+
 type cacheMiddleware struct {
-	maxAge int
-	next   http.Handler
+	maxAge     int
+	defaultTTL time.Duration
+	routeTTLs  map[string]time.Duration
+	cache      *responseCache
+	next       http.Handler
 }
 
 func newCacheMiddleware(maxAge int, next http.Handler) *cacheMiddleware {
-	return &cacheMiddleware{maxAge: maxAge, next: next}
+	return newCacheMiddlewareWithCache(maxAge, defaultResponseTTL, nil, newResponseCache(), next)
 }
 
-// bodyRecorder captures the status and body so the body can be hashed for
-// the ETag before anything is committed to the client. Headers set by the
+func newCacheMiddlewareWithCache(maxAge int, defaultTTL time.Duration, routeTTLs map[string]time.Duration, cache *responseCache, next http.Handler) *cacheMiddleware {
+	if cache == nil {
+		cache = newResponseCache()
+	}
+	return &cacheMiddleware{
+		maxAge: maxAge, defaultTTL: defaultTTL, routeTTLs: routeTTLs,
+		cache: cache, next: next,
+	}
+}
+
+// bodyRecorder captures the status and body so the body can be hashed for the
+// ETag before anything is committed to the client. Headers set by the
 // wrapped handler land on the real response through the embedded writer.
 type bodyRecorder struct {
 	http.ResponseWriter
@@ -52,6 +130,22 @@ func (r *bodyRecorder) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+func (m *cacheMiddleware) ttl(path string) time.Duration {
+	var bestPattern string
+	var ttl time.Duration
+	for pattern, configured := range m.routeTTLs {
+		prefix := strings.TrimSuffix(pattern, "*")
+		matches := path == pattern || (strings.HasSuffix(pattern, "*") && strings.HasPrefix(path, prefix))
+		if matches && len(pattern) > len(bestPattern) {
+			bestPattern, ttl = pattern, configured
+		}
+	}
+	if bestPattern != "" {
+		return ttl
+	}
+	return m.defaultTTL
+}
+
 func (m *cacheMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/healthz" || r.URL.Path == "/api/indexer":
@@ -71,16 +165,36 @@ func (m *cacheMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ttl := m.ttl(r.URL.Path)
+	if ttl <= 0 {
+		w.Header().Set("X-Cache", "BYPASS")
+		m.next.ServeHTTP(w, r)
+		return
+	}
+
+	key := r.URL.RequestURI()
+	if entry, ok := m.cache.get(key, time.Now()); ok {
+		w.Header().Set("X-Cache", "HIT")
+		w.Header().Set("Content-Type", entry.contentType)
+		w.Header().Set("ETag", entry.etag)
+		w.Header().Set("Cache-Control", "public, max-age="+strconv.Itoa(m.maxAge))
+		if etagMatches(r.Header.Get("If-None-Match"), entry.etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(entry.body)
+		return
+	}
+
+	w.Header().Set("X-Cache", "MISS")
 	rec := &bodyRecorder{ResponseWriter: w}
 	m.next.ServeHTTP(rec, r)
 	status := rec.status
 	if status == 0 {
 		status = http.StatusOK
 	}
-
 	if status != http.StatusOK {
-		// Errors and redirects are per-request facts; caching them would
-		// pin a failure (or a validation message) into every browser.
 		w.WriteHeader(status)
 		_, _ = w.Write(rec.body)
 		return
@@ -88,15 +202,33 @@ func (m *cacheMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	sum := sha256.Sum256(rec.body)
 	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
-
+	contentType := w.Header().Get("Content-Type")
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "public, max-age="+strconv.Itoa(m.maxAge))
-	if etagMatches(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
+	m.cache.put(key, cachedResponse{
+		body: append([]byte(nil), rec.body...), contentType: contentType, etag: etag,
+		expiresAt: time.Now().Add(ttl), resources: cacheResources(r.URL.Path),
+	}, time.Now())
 	w.WriteHeader(status)
 	_, _ = w.Write(rec.body)
+}
+
+func cacheResources(path string) []string {
+	switch {
+	case path == "/api/stats":
+		return []string{"stats"}
+	case path == "/api/institutions" || strings.HasPrefix(path, "/api/institutions/"):
+		if strings.HasSuffix(path, "/stats") {
+			return []string{"institutions", "institution-stats"}
+		}
+		return []string{"institutions"}
+	case path == "/api/grants" || strings.HasPrefix(path, "/api/grants/"):
+		return []string{"grants"}
+	case path == "/api/activity" || strings.HasPrefix(path, "/api/activity/"):
+		return []string{"activity"}
+	default:
+		return []string{"api"}
+	}
 }
 
 // etagMatches reports whether an If-None-Match header covers etag. The

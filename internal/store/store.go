@@ -21,11 +21,14 @@ import (
 // Postgres without a code change.
 type PoolConfig struct {
 	MaxConns            int32
+	MinIdleConns        int32
 	MaxConnLifetimeSecs int
+	MaxConnIdleTimeSecs int
 }
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	readPool *pgxpool.Pool
 
 	statsMu     sync.Mutex
 	statsCached Stats
@@ -33,6 +36,36 @@ type Store struct {
 }
 
 func Connect(ctx context.Context, databaseURL string, opts ...PoolConfig) (*Store, error) {
+	pool, err := newPool(ctx, databaseURL, opts...)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{pool: pool}
+	if err := s.migrate(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// ConnectWithReadReplica connects to the primary and, when configured, a
+// separate read pool. Schema changes and writes always stay on the primary.
+// Read queries automatically use the primary when the replica cannot serve
+// them.
+func ConnectWithReadReplica(ctx context.Context, databaseURL, readDatabaseURL string, opts ...PoolConfig) (*Store, error) {
+	s, err := Connect(ctx, databaseURL, opts...)
+	if err != nil || readDatabaseURL == "" {
+		return s, err
+	}
+	s.readPool, err = newPool(ctx, readDatabaseURL, opts...)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func newPool(ctx context.Context, databaseURL string, opts ...PoolConfig) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
@@ -42,20 +75,21 @@ func Connect(ctx context.Context, databaseURL string, opts ...PoolConfig) (*Stor
 		if opts[0].MaxConns > 0 {
 			cfg.MaxConns = opts[0].MaxConns
 		}
+		if opts[0].MinIdleConns > 0 {
+			cfg.MinIdleConns = opts[0].MinIdleConns
+		}
 		if opts[0].MaxConnLifetimeSecs > 0 {
 			cfg.MaxConnLifetime = time.Duration(opts[0].MaxConnLifetimeSecs) * time.Second
+		}
+		if opts[0].MaxConnIdleTimeSecs > 0 {
+			cfg.MaxConnIdleTime = time.Duration(opts[0].MaxConnIdleTimeSecs) * time.Second
 		}
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	s := &Store{pool: pool}
-	if err := s.migrate(ctx); err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return s, nil
+	return pool, nil
 }
 
 // ConnectWithRetry is Connect with bounded retry, for a long-lived service
@@ -72,6 +106,18 @@ func ConnectWithRetry(ctx context.Context, databaseURL string, maxWait time.Dura
 	err := retryUntil(ctx, maxWait, 500*time.Millisecond, 5*time.Second, func() error {
 		var err error
 		st, err = Connect(ctx, databaseURL, opts...)
+		return err
+	})
+	return st, err
+}
+
+// ConnectWithReadReplicaRetry retries the primary connection during startup
+// while optionally attaching a read replica once the primary is available.
+func ConnectWithReadReplicaRetry(ctx context.Context, databaseURL, readDatabaseURL string, maxWait time.Duration, opts ...PoolConfig) (*Store, error) {
+	var st *Store
+	err := retryUntil(ctx, maxWait, 500*time.Millisecond, 5*time.Second, func() error {
+		var err error
+		st, err = ConnectWithReadReplica(ctx, databaseURL, readDatabaseURL, opts...)
 		return err
 	})
 	return st, err
@@ -107,7 +153,96 @@ func retryUntil(ctx context.Context, maxWait, initialBackoff, maxBackoff time.Du
 	}
 }
 
-func (s *Store) Close() { s.pool.Close() }
+func (s *Store) Close() {
+	if s.readPool != nil {
+		s.readPool.Close()
+	}
+	s.pool.Close()
+}
+
+type ConnectionPoolStats struct {
+	MaxConns          int32
+	AcquiredConns     int32
+	IdleConns         int32
+	TotalConns        int32
+	AvailableConns    int32
+	EmptyAcquireCount int64
+	AcquireDuration   time.Duration
+}
+
+type DBPoolStats struct {
+	Primary     ConnectionPoolStats
+	ReadReplica *ConnectionPoolStats
+}
+
+// PoolStats snapshots connection pressure for readiness and metrics.
+func (s *Store) PoolStats() DBPoolStats {
+	stats := DBPoolStats{Primary: connectionPoolStats(s.pool.Stat())}
+	if s.readPool != nil {
+		replica := connectionPoolStats(s.readPool.Stat())
+		stats.ReadReplica = &replica
+	}
+	return stats
+}
+
+func connectionPoolStats(stat *pgxpool.Stat) ConnectionPoolStats {
+	available := stat.MaxConns() - stat.AcquiredConns() - stat.ConstructingConns()
+	if available < 0 {
+		available = 0
+	}
+	return ConnectionPoolStats{
+		MaxConns:          stat.MaxConns(),
+		AcquiredConns:     stat.AcquiredConns(),
+		IdleConns:         stat.IdleConns(),
+		TotalConns:        stat.TotalConns(),
+		AvailableConns:    available,
+		EmptyAcquireCount: stat.EmptyAcquireCount(),
+		AcquireDuration:   stat.AcquireDuration(),
+	}
+}
+
+// queryRead and queryRowRead use the read replica when possible, but preserve
+// service availability by retrying a failed replica operation on primary.
+func (s *Store) queryRead(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	if s.readPool != nil {
+		rows, err := s.readPool.Query(ctx, query, args...)
+		if err == nil {
+			return rows, nil
+		}
+	}
+	return s.pool.Query(ctx, query, args...)
+}
+
+type fallbackRow struct {
+	replica pgx.Row
+	pool    *pgxpool.Pool
+	ctx     context.Context
+	query   string
+	args    []any
+}
+
+func (r fallbackRow) Scan(dest ...any) error {
+	if r.replica != nil {
+		err := r.replica.Scan(dest...)
+		if err == nil || err == pgx.ErrNoRows {
+			return err
+		}
+	}
+	return r.pool.QueryRow(r.ctx, r.query, r.args...).Scan(dest...)
+}
+
+func (s *Store) queryRowRead(ctx context.Context, query string, args ...any) pgx.Row {
+	if s.readPool == nil {
+		return s.pool.QueryRow(ctx, query, args...)
+	}
+	return fallbackRow{
+		replica: s.readPool.QueryRow(ctx, query, args...),
+		pool:    s.pool,
+		ctx:     ctx,
+		query:   query,
+		args:    args,
+	}
+}
 
 func (s *Store) migrate(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, schema)
@@ -170,7 +305,8 @@ CREATE TABLE IF NOT EXISTS activity (
     seen_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_xdr TEXT;
-CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
+CREATE INDEX IF NOT EXISTS activity_ledger_seen_at_idx ON activity (ledger DESC, seen_at DESC);
+DROP INDEX IF EXISTS activity_ledger_idx;
 
 -- Covering indexes for the hot list queries: GrantsPage filters on sponsor,
 -- institution and status (singly or combined) and always orders by grant_id
@@ -278,7 +414,7 @@ type IndexerStatus struct {
 // IndexerStatus reports indexing progress and any skipped history.
 func (s *Store) IndexerStatus(ctx context.Context) (IndexerStatus, error) {
 	var st IndexerStatus
-	err := s.pool.QueryRow(ctx, `
+	err := s.queryRowRead(ctx, `
 		SELECT cursor_ledger, chain_tip, updated_at, last_gap_from, last_gap_to, last_gap_at,
 		       last_reconcile_at, last_reconcile_repairs
 		FROM indexer_state WHERE id = 1`,
@@ -609,7 +745,7 @@ type InstitutionStats struct {
 // ----- queries ---------------------------------------------------------------
 
 func (s *Store) Institutions(ctx context.Context) ([]Institution, error) {
-	rows, err := s.pool.Query(ctx, `SELECT address, payout, name, country, status, registered_at FROM institutions ORDER BY registered_at DESC`)
+	rows, err := s.queryRead(ctx, `SELECT address, payout, name, country, status, registered_at FROM institutions ORDER BY registered_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -627,7 +763,7 @@ func (s *Store) Institutions(ctx context.Context) ([]Institution, error) {
 
 func (s *Store) Institution(ctx context.Context, address string) (Institution, error) {
 	var i Institution
-	err := s.pool.QueryRow(ctx,
+	err := s.queryRowRead(ctx,
 		`SELECT address, payout, name, country, status, registered_at FROM institutions WHERE address = $1`, address,
 	).Scan(&i.Address, &i.Payout, &i.Name, &i.Country, &i.Status, &i.RegisteredAt)
 	return i, err
@@ -643,7 +779,7 @@ func (s *Store) Grants(ctx context.Context, sponsor, institution, status string)
 		  AND ($2 = '' OR institution = $2)
 		  AND ($3 = '' OR status = $3)
 		ORDER BY grant_id DESC`
-	rows, err := s.pool.Query(ctx, sql, sponsor, institution, status)
+	rows, err := s.queryRead(ctx, sql, sponsor, institution, status)
 	if err != nil {
 		return nil, err
 	}
@@ -661,7 +797,7 @@ func (s *Store) Grants(ctx context.Context, sponsor, institution, status string)
 
 func (s *Store) Grant(ctx context.Context, grantID int64) (Grant, error) {
 	var g Grant
-	err := s.pool.QueryRow(ctx, `
+	err := s.queryRowRead(ctx, `
 		SELECT grant_id, sponsor, beneficiary, institution, token, term_amount, terms_total, next_term, status, created_at,
 		       CASE WHEN status = 'active' THEN term_amount * (terms_total - next_term) ELSE 0 END
 		FROM grants WHERE grant_id = $1`, grantID,
@@ -675,13 +811,13 @@ func (s *Store) Terms(ctx context.Context, grantID int64) ([]Term, error) {
 	var total int
 	var nextTerm int
 	var status string
-	if err := s.pool.QueryRow(ctx,
+	if err := s.queryRowRead(ctx,
 		`SELECT terms_total, next_term, status FROM grants WHERE grant_id = $1`, grantID,
 	).Scan(&total, &nextTerm, &status); err != nil {
 		return nil, err
 	}
 
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.queryRead(ctx, `
 		SELECT grant_id, term_index, status, attested_at, release_after
 		FROM terms WHERE grant_id = $1 ORDER BY term_index`, grantID)
 	if err != nil {
@@ -754,7 +890,7 @@ func (s *Store) DueTerms(ctx context.Context, now int64, limit int) ([]DueTerm, 
 	if limit < 1 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.queryRead(ctx, `
 		SELECT g.grant_id, g.next_term, t.release_after, g.institution, g.term_amount, g.token
 		FROM grants g
 		JOIN terms t ON t.grant_id = g.grant_id AND t.term_index = g.next_term
@@ -784,7 +920,7 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 	if limit < 1 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.queryRead(ctx, `
 		SELECT ledger, tx_hash, contract, event, payload, seen_at, event_xdr
 		FROM activity ORDER BY ledger DESC, seen_at DESC LIMIT $1`, limit)
 	if err != nil {
@@ -804,7 +940,7 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var st Stats
-	err := s.pool.QueryRow(ctx, `
+	err := s.queryRowRead(ctx, `
 		SELECT
 		  (SELECT COUNT(*) FROM institutions),
 		  (SELECT COUNT(*) FROM institutions WHERE status = 'verified'),
@@ -846,13 +982,21 @@ func (s *Store) CachedStats(ctx context.Context, ttl time.Duration) (Stats, erro
 	return st, nil
 }
 
+// InvalidateStatsCache forces the next CachedStats call to refresh from the
+// read model after an indexed write.
+func (s *Store) InvalidateStatsCache() {
+	s.statsMu.Lock()
+	s.statsAt = time.Time{}
+	s.statsMu.Unlock()
+}
+
 // InstitutionStats returns per-institution totals joined from grants and
 // terms in one query. It returns pgx.ErrNoRows when the address is not a known
 // institution, so a typo'd address 404s instead of returning a row of zeros
 // that looks like a real (empty) school.
 func (s *Store) InstitutionStats(ctx context.Context, address string) (InstitutionStats, error) {
 	var exists string
-	if err := s.pool.QueryRow(ctx, `SELECT address FROM institutions WHERE address = $1`, address).Scan(&exists); err != nil {
+	if err := s.queryRowRead(ctx, `SELECT address FROM institutions WHERE address = $1`, address).Scan(&exists); err != nil {
 		return InstitutionStats{}, err
 	}
 
@@ -864,7 +1008,7 @@ func (s *Store) InstitutionStats(ctx context.Context, address string) (Instituti
 		termsDisputed int
 		totalReleased int64
 	)
-	err := s.pool.QueryRow(ctx, `
+	err := s.queryRowRead(ctx, `
 		SELECT
 			COUNT(DISTINCT g.grant_id),
 			COUNT(t.term_index),

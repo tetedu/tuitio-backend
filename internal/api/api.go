@@ -26,16 +26,55 @@ const defaultReadyMaxStale = 120 * time.Second
 // endpoint; without a cache each poll re-scans institutions, grants and terms
 // even though the underlying totals rarely change within a few seconds.
 const defaultStatsCacheTTL = 2 * time.Second
+const defaultDBMinAvailableConns int32 = 1
 
 type Server struct {
-	store         *store.Store
-	broker        *activity.Broker
-	readyMaxStale time.Duration
-	statsCacheTTL time.Duration
+	store               *store.Store
+	broker              *activity.Broker
+	readyMaxStale       time.Duration
+	readyMinDBAvailable int32
+	statsCacheTTL       time.Duration
+	responseCache       *responseCache
+	apiCacheTTL         time.Duration
+	cacheRouteTTLs      map[string]time.Duration
 }
 
 func New(st *store.Store) *Server {
-	return &Server{store: st, readyMaxStale: defaultReadyMaxStale, statsCacheTTL: defaultStatsCacheTTL}
+	return &Server{
+		store: st, readyMaxStale: defaultReadyMaxStale, readyMinDBAvailable: defaultDBMinAvailableConns,
+		statsCacheTTL: defaultStatsCacheTTL,
+		responseCache: newResponseCache(), apiCacheTTL: defaultResponseTTL,
+	}
+}
+
+// WithResponseCache configures in-memory response caching. Route overrides
+// accept exact paths or trailing-asterisk prefixes; a zero TTL bypasses cache.
+func (s *Server) WithResponseCache(defaultTTL time.Duration, routeTTLs map[string]time.Duration) *Server {
+	if defaultTTL >= 0 {
+		s.apiCacheTTL = defaultTTL
+	}
+	s.cacheRouteTTLs = make(map[string]time.Duration, len(routeTTLs))
+	for route, ttl := range routeTTLs {
+		s.cacheRouteTTLs[route] = ttl
+	}
+	return s
+}
+
+// CacheInvalidator returns the callback used by the indexer to evict response
+// entries when it commits changes to the corresponding read-model resources.
+func (s *Server) CacheInvalidator() func(...string) {
+	if s.responseCache == nil {
+		s.responseCache = newResponseCache()
+	}
+	return func(resources ...string) {
+		s.responseCache.invalidate(resources...)
+		for _, resource := range resources {
+			if resource == "stats" && s.store != nil {
+				s.store.InvalidateStatsCache()
+				break
+			}
+		}
+	}
 }
 
 // WithStatsCacheTTL sets how long GET /api/stats may serve a cached aggregate
@@ -50,6 +89,15 @@ func (s *Server) WithStatsCacheTTL(d time.Duration) *Server {
 func (s *Server) WithReadinessMaxStale(d time.Duration) *Server {
 	if d > 0 {
 		s.readyMaxStale = d
+	}
+	return s
+}
+
+// WithDBPoolReadiness sets the minimum spare primary connections needed to
+// report ready. A zero threshold disables the pool-capacity check.
+func (s *Server) WithDBPoolReadiness(minAvailable int32) *Server {
+	if minAvailable >= 0 {
+		s.readyMinDBAvailable = minAvailable
 	}
 	return s
 }
@@ -103,7 +151,10 @@ func (s *Server) routesMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	// "/{$}" matches the root path exactly, so unknown paths still 404
 	// rather than falling through to this handler.
-	mux.Handle("GET /metrics", metrics.Handler())
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		s.recordDBPoolMetrics()
+		metrics.Handler().ServeHTTP(w, r)
+	})
 	for _, r := range s.routes() {
 		mux.HandleFunc(r.method+" "+r.pattern, r.handler)
 	}
@@ -181,8 +232,24 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not ready", "reason": "database unavailable"})
 		return
 	}
-	body := map[string]any{"lag_ledgers": st.LagLedgers, "stale_seconds": st.StaleSeconds}
+	pools := s.store.PoolStats()
+	s.recordDBPoolMetrics()
+	body := map[string]any{
+		"lag_ledgers": st.LagLedgers, "stale_seconds": st.StaleSeconds,
+		"db_pool_available_connections": pools.Primary.AvailableConns,
+		"db_pool_max_connections":       pools.Primary.MaxConns,
+		"db_pool_acquired_connections":  pools.Primary.AcquiredConns,
+		"db_pool_idle_connections":      pools.Primary.IdleConns,
+		"db_pool_empty_acquires":        pools.Primary.EmptyAcquireCount,
+		"db_pool_min_available":         s.readyMinDBAvailable,
+	}
 	if reason := readinessReason(st, s.readyMaxStale); reason != "" {
+		body["status"] = "not ready"
+		body["reason"] = reason
+		writeJSON(w, http.StatusServiceUnavailable, body)
+		return
+	}
+	if reason := poolReadinessReason(pools.Primary.AvailableConns, s.readyMinDBAvailable); reason != "" {
 		body["status"] = "not ready"
 		body["reason"] = reason
 		writeJSON(w, http.StatusServiceUnavailable, body)
@@ -190,6 +257,21 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	}
 	body["status"] = "ready"
 	writeJSON(w, http.StatusOK, body)
+}
+
+func (s *Server) recordDBPoolMetrics() {
+	if s.store == nil {
+		return
+	}
+	pools := s.store.PoolStats()
+	record := func(name string, pool store.ConnectionPoolStats) {
+		metrics.RecordDatabasePool(name, pool.MaxConns, pool.AcquiredConns, pool.IdleConns,
+			pool.TotalConns, pool.AvailableConns, pool.EmptyAcquireCount, pool.AcquireDuration)
+	}
+	record("primary", pools.Primary)
+	if pools.ReadReplica != nil {
+		record("read_replica", *pools.ReadReplica)
+	}
 }
 
 // readinessReason reports why the read model is not ready to serve fresh data,
@@ -202,6 +284,13 @@ func readinessReason(st store.IndexerStatus, maxStale time.Duration) string {
 	}
 	if st.StaleSeconds != nil && *st.StaleSeconds > int64(maxStale.Seconds()) {
 		return "indexer stale"
+	}
+	return ""
+}
+
+func poolReadinessReason(available, minimum int32) string {
+	if minimum > 0 && available < minimum {
+		return "database pool connections below threshold"
 	}
 	return ""
 }

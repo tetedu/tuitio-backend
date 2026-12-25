@@ -74,6 +74,8 @@ func main() {
 	// Backfill from a recent ledger unless told otherwise.
 	startLedger := parseLedger(getenv("START_LEDGER", "0"))
 	ix := indexer.New(rpc.New(rpcURL), st, []string{registry, escrow}, 10*time.Second, startLedger)
+	apiServer := api.New(st)
+	ix.SetCacheInvalidator(apiServer.CacheInvalidator())
 	go ix.Run(ctx)
 	go notify.NewDispatcher(st).Run(ctx)
 
@@ -81,7 +83,7 @@ func main() {
 	host := getenv("HOST", "0.0.0.0")
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(host, apiPort),
-		Handler:           api.NewHandler(api.New(st), origins),
+		Handler:           apiServer.RoutesWithCORS(origins),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {

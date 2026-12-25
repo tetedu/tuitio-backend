@@ -59,7 +59,12 @@ func NewHandler(s *Server, origins []string, maxAge ...int) http.Handler {
 	if len(maxAge) > 0 {
 		age = maxAge[0]
 	}
-	var handler http.Handler = newCORSMiddleware(origins, newCacheMiddleware(age, s.Routes()))
+	if s.responseCache == nil {
+		s.responseCache = newResponseCache()
+	}
+	var handler http.Handler = newCORSMiddleware(origins, newCacheMiddlewareWithCache(
+		age, s.apiCacheTTL, s.cacheRouteTTLs, s.responseCache, s.Routes(),
+	))
 	handler = s.SecurityHeadersMiddleware(handler)
 	handler = s.LoggingMiddleware(handler)
 	handler = s.RequestIDMiddleware(handler)

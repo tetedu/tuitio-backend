@@ -6,10 +6,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Config struct {
 	DatabaseURL              string
+	ReadDatabaseURL          string
 	RpcURL                   string
 	RegistryContract         string
 	EscrowContract           string
@@ -20,16 +22,22 @@ type Config struct {
 	Host                     string
 	AllowedOrigins           []string
 	CacheMaxAge              int
+	APICacheTTL              time.Duration
+	APICacheRouteTTLs        map[string]time.Duration
 	ReadinessMaxStaleSeconds int // how stale the indexer may be and still report ready
 	DBConnectMaxWaitSeconds  int // how long to retry the initial DB connection on boot
 	DBMaxConns               int32
+	DBMinIdleConns           int32
 	DBMaxConnLifetimeSeconds int
+	DBMaxConnIdleTimeSeconds int
+	DBReadyMinAvailableConns int32
 }
 
 // Load reads configuration and fails fast on anything missing or malformed.
 func Load() (Config, error) {
 	c := Config{
 		DatabaseURL:      os.Getenv("DATABASE_URL"),
+		ReadDatabaseURL:  os.Getenv("READ_DATABASE_URL"),
 		RpcURL:           os.Getenv("SOROBAN_RPC_URL"),
 		RegistryContract: os.Getenv("REGISTRY_CONTRACT"),
 		EscrowContract:   os.Getenv("ESCROW_CONTRACT"),
@@ -73,6 +81,17 @@ func Load() (Config, error) {
 	}
 	c.CacheMaxAge = cacheAge
 
+	apiCacheTTL, err := time.ParseDuration(getenv("API_CACHE_TTL", "2s"))
+	if err != nil || apiCacheTTL < 0 {
+		return c, fmt.Errorf("API_CACHE_TTL must be a non-negative duration")
+	}
+	c.APICacheTTL = apiCacheTTL
+
+	c.APICacheRouteTTLs, err = parseCacheRouteTTLs(os.Getenv("API_CACHE_ROUTE_TTLS"))
+	if err != nil {
+		return c, err
+	}
+
 	c.AllowedOrigins = allowedOrigins
 
 	recInt, err := strconv.Atoi(getenv("RECONCILE_INTERVAL", "0"))
@@ -107,13 +126,56 @@ func Load() (Config, error) {
 	}
 	c.DBMaxConns = int32(dbMaxConns)
 
+	dbMinIdleConns, err := strconv.Atoi(getenv("DB_MIN_IDLE_CONNS", "0"))
+	if err != nil || dbMinIdleConns < 0 || dbMinIdleConns > dbMaxConns {
+		return c, fmt.Errorf("DB_MIN_IDLE_CONNS must be between 0 and DB_MAX_CONNS")
+	}
+	c.DBMinIdleConns = int32(dbMinIdleConns)
+
 	dbMaxLife, err := strconv.Atoi(getenv("DB_MAX_CONN_LIFETIME_SECONDS", "3600"))
 	if err != nil || dbMaxLife < 0 {
 		return c, fmt.Errorf("DB_MAX_CONN_LIFETIME_SECONDS must be a non-negative integer")
 	}
 	c.DBMaxConnLifetimeSeconds = dbMaxLife
 
+	dbIdleTime, err := strconv.Atoi(getenv("DB_MAX_CONN_IDLE_TIME_SECONDS", "300"))
+	if err != nil || dbIdleTime < 0 {
+		return c, fmt.Errorf("DB_MAX_CONN_IDLE_TIME_SECONDS must be a non-negative integer")
+	}
+	c.DBMaxConnIdleTimeSeconds = dbIdleTime
+
+	minAvailable, err := strconv.Atoi(getenv("DB_READY_MIN_AVAILABLE_CONNS", "1"))
+	if err != nil || minAvailable < 0 {
+		return c, fmt.Errorf("DB_READY_MIN_AVAILABLE_CONNS must be a non-negative integer")
+	}
+	c.DBReadyMinAvailableConns = int32(minAvailable)
+
 	return c, nil
+}
+
+func parseCacheRouteTTLs(raw string) (map[string]time.Duration, error) {
+	ttls := make(map[string]time.Duration)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, "=", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("API_CACHE_ROUTE_TTLS entries must be /api/path=duration")
+		}
+		pattern := strings.TrimSpace(parts[0])
+		if !strings.HasPrefix(pattern, "/api/") || strings.ContainsAny(pattern, " ?") ||
+			(strings.Contains(pattern, "*") && !strings.HasSuffix(pattern, "*")) {
+			return nil, fmt.Errorf("invalid API_CACHE_ROUTE_TTLS path %q", pattern)
+		}
+		ttl, err := time.ParseDuration(strings.TrimSpace(parts[1]))
+		if err != nil || ttl < 0 {
+			return nil, fmt.Errorf("invalid API_CACHE_ROUTE_TTLS duration for %q", pattern)
+		}
+		ttls[pattern] = ttl
+	}
+	return ttls, nil
 }
 
 func getenv(key, fallback string) string {

@@ -31,7 +31,7 @@ them into a Postgres read model the frontend can query.
 |---|---|
 | `GET /` | service descriptor listing every endpoint |
 | `GET /healthz` | liveness — process up and database reachable |
-| `GET /readyz` | readiness — database reachable *and* the indexer has synced recently (`503` with a `reason` otherwise) |
+| `GET /readyz` | readiness — database reachable, indexer fresh, and primary-pool capacity above threshold (`503` with a `reason` otherwise) |
 | `GET /api/institutions?limit=&cursor=` | registered institutions, keyset-paginated on `(registered_at, address)` |
 | `GET /api/institutions/{address}` | one institution |
 | `GET /api/institutions/{address}/stats` | per-institution grant & term totals (grants_total, terms_released, terms_refunded, total_released, dispute_rate — a share of *attested* terms, since an unattested term has no recorded state to dispute) |
@@ -49,7 +49,7 @@ them into a Postgres read model the frontend can query.
 | `GET /api/stats` | protocol counters |
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
 | `GET /openapi.json` | OpenAPI 3.1 description of every route above; a drift test keeps it in sync |
-| `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request-duration histogram) |
+| `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request duration and database-pool pressure) |
 
 ### List pagination
 
@@ -196,17 +196,56 @@ reconciliation ran.
 
 ## Configuration
 
-See [.env.example](.env.example): `DATABASE_URL`, `SOROBAN_RPC_URL`,
+See [.env.example](.env.example): `DATABASE_URL`, optional `READ_DATABASE_URL`
+(a Postgres read replica; API reads use it when available and fall back to the
+primary, while indexer writes and schema migrations always use `DATABASE_URL`),
+`SOROBAN_RPC_URL`,
 `REGISTRY_CONTRACT`, `ESCROW_CONTRACT`, `START_LEDGER` (0 = start at chain
 tip; set below the first tracked event to backfill), `POLL_SECONDS`, `PORT`,
-`CACHE_MAX_AGE` (seconds of `Cache-Control` on `/api/*` GET responses, which
-also carry an `ETag` so conditional requests get `304`; `/healthz` and
-`/api/indexer` are always `no-store`), `READINESS_MAX_STALE_SECONDS` (how long
+`CACHE_MAX_AGE` (seconds of `Cache-Control` on `/api/*` GET responses),
+`API_CACHE_TTL` (default in-memory response lifetime, default `2s`) and
+`API_CACHE_ROUTE_TTLS` (comma-separated exact paths or trailing-`*` prefixes
+with duration overrides, such as `/api/grants*=5s,/api/stats=1s`). Cached
+responses report `X-Cache: HIT|MISS`; indexer writes evict relevant entries.
+`/healthz` and `/api/indexer` are always `no-store`. `READINESS_MAX_STALE_SECONDS` (how long
 the indexer may go without advancing before `/readyz` reports not-ready,
 default 120), `DB_CONNECT_MAX_WAIT_SECONDS` (how long to retry the initial
 database connection on boot before exiting, so a database that is still waking
 or was just recreated does not crash-loop the service; default 60, 0 to fail
-fast).
+fast), and the pool settings below.
+
+### Connection-pool tuning
+
+The default `DB_MAX_CONNS=4` is a conservative per-pool cap for the free-tier
+database. When `READ_DATABASE_URL` is configured, the same cap applies to each
+database separately. Budget the sum across service instances and pools against
+the provider's connection limit, leaving room for migrations and operators.
+pgx exposes `DB_MIN_IDLE_CONNS` (warm idle connections) and
+`DB_MAX_CONN_IDLE_TIME_SECONDS` (how long an idle connection is retained),
+rather than a standalone max-idle count. Defaults are `0` and `300`; setting
+one minimum idle connection can reduce connection-setup latency for steady
+traffic, but consumes a slot while idle. `DB_MAX_CONN_LIFETIME_SECONDS=3600`
+limits connection age. `/readyz` reports not-ready when primary spare capacity
+falls below `DB_READY_MIN_AVAILABLE_CONNS` (default `1`; `0` disables this
+check). `/metrics` exposes pool capacity, utilization, cumulative waits and
+empty-acquire counts for both primary and read-replica pools.
+
+To compare pool sizes under concurrent query load, run
+`go test ./internal/store -run '^$' -bench '^BenchmarkPoolUnderLoad$' -benchmem -count=3`.
+The benchmark compares max-connections values of 1, 2, 4 and 8 with zero or one
+minimum idle connection, reporting acquire wait and pool saturation. Use the
+same command against the deployment's actual Postgres tier before increasing
+the defaults; local embedded-Postgres results are not a substitute for the
+provider's connection limit and latency.
+
+Cursor list performance can be measured at 1K, 10K, 100K and 1M rows with
+`go test ./internal/store -run '^$' -bench '^BenchmarkCursorPaginationScale$' -benchmem -benchtime=100x`.
+The benchmark seeds institutions, grants and activity in bulk, then reports
+first-page timings for each list query and dataset size. These measurements
+are intended to compare trends on the same machine; they are not hard latency
+guarantees across different Postgres hosts. Pagination order and keyset
+predicates are backed by the institution/grant indexes above and the
+`(ledger DESC, seen_at DESC)` activity index.
 
 ## Deployment
 

@@ -3,7 +3,9 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 )
 
 // stubHandler is the inner handler the cache middleware wraps; it records
@@ -125,6 +127,58 @@ func TestCacheControlConfigurable(t *testing.T) {
 
 	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=60" {
 		t.Errorf("Cache-Control = %q, want %q", got, "public, max-age=60")
+	}
+}
+
+func TestResponseCacheHitAndResourceInvalidation(t *testing.T) {
+	cache := newResponseCache()
+	requests := 0
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = w.Write([]byte(strconv.Itoa(requests)))
+	})
+	h := newCacheMiddlewareWithCache(5, time.Minute, nil, cache, next)
+
+	request := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants", nil))
+		return rec
+	}
+
+	first := request()
+	if first.Header().Get("X-Cache") != "MISS" || first.Body.String() != "1" {
+		t.Fatalf("first response: X-Cache=%q body=%q", first.Header().Get("X-Cache"), first.Body.String())
+	}
+	second := request()
+	if second.Header().Get("X-Cache") != "HIT" || second.Body.String() != "1" {
+		t.Fatalf("second response: X-Cache=%q body=%q", second.Header().Get("X-Cache"), second.Body.String())
+	}
+
+	cache.invalidate("grants")
+	third := request()
+	if third.Header().Get("X-Cache") != "MISS" || third.Body.String() != "2" {
+		t.Fatalf("response after invalidation: X-Cache=%q body=%q", third.Header().Get("X-Cache"), third.Body.String())
+	}
+}
+
+func TestResponseCacheRouteTTLOverride(t *testing.T) {
+	cache := newResponseCache()
+	requests := 0
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = w.Write([]byte("ok"))
+	})
+	h := newCacheMiddlewareWithCache(5, time.Minute, map[string]time.Duration{"/api/grants*": 0}, cache, next)
+
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants/42", nil))
+		if got := rec.Header().Get("X-Cache"); got != "BYPASS" {
+			t.Errorf("X-Cache = %q, want BYPASS", got)
+		}
+	}
+	if requests != 2 {
+		t.Errorf("handler called %d times, want 2", requests)
 	}
 }
 

@@ -152,7 +152,7 @@ func (s *Store) InstitutionsPage(ctx context.Context, cursor string, limit int) 
 	query += ` ORDER BY registered_at DESC, address DESC LIMIT $` + strconv.Itoa(len(args)+1)
 	args = append(args, limit+1)
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.queryRead(ctx, query, args...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -196,7 +196,7 @@ func (s *Store) GrantsPage(ctx context.Context, sponsor, institution, status, cu
 	query += ` ORDER BY grant_id DESC LIMIT $` + strconv.Itoa(len(args)+1)
 	args = append(args, limit+1)
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.queryRead(ctx, query, args...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -235,7 +235,7 @@ func (s *Store) ActivityPage(ctx context.Context, cursor string, limit int) ([]A
 	query += ` ORDER BY ledger DESC, seen_at DESC LIMIT $` + strconv.Itoa(len(args)+1)
 	args = append(args, limit+1)
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.queryRead(ctx, query, args...)
 	if err != nil {
 		return nil, "", err
 	}
