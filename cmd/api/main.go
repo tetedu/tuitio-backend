@@ -21,10 +21,23 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/reconcile"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/telemetry"
 )
 
 func main() {
 	log.SetDefault(log.New(os.Getenv("LOG_FORMAT")))
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	shutdownTracing, err := telemetry.Setup(ctx, "0.0.1")
+	if err != nil {
+		slog.Default().Error("telemetry setup failed", "error", err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = shutdownTracing(context.Background())
+	}()
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -32,9 +45,6 @@ func main() {
 		os.Exit(1)
 	}
 	log.LogConfig(context.Background(), cfg)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	st, err := store.ConnectWithRetry(ctx, cfg.DatabaseURL,
 		time.Duration(cfg.DBConnectMaxWaitSeconds)*time.Second,
@@ -49,10 +59,15 @@ func main() {
 	defer st.Close()
 
 	client := rpc.New(cfg.RpcURL)
+	if err := client.CheckNetworkAndContracts(ctx, cfg.NetworkPassphrase,
+		[]string{cfg.RegistryContract, cfg.EscrowContract}); err != nil {
+		slog.Default().Warn("network/contract check failed", "error", err)
+	}
 	ix := indexer.New(client, st,
 		[]string{cfg.RegistryContract, cfg.EscrowContract},
 		time.Duration(cfg.PollSeconds)*time.Second,
 		cfg.StartLedger,
+		cfg.BatchSize,
 	)
 
 	// Live-activity broker: the indexer publishes each recorded activity and the
@@ -105,10 +120,13 @@ func main() {
 
 	srv := &http.Server{
 		Addr: net.JoinHostPort(cfg.Host, cfg.Port),
-		Handler: api.NewHandler(api.New(st).
+		Handler: api.New(st).
 			SetActivityBroker(broker).
-			WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds)*time.Second),
-			cfg.AllowedOrigins, cfg.CacheMaxAge),
+			WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds)*time.Second).
+			WithAdminReconcile(esc, repo, cfg.AdminKey).
+			WithLogSampleRate(cfg.LogSampleRate).
+			WithRPCClient(client).
+			RoutesWithCORS(cfg.AllowedOrigins, cfg.CacheMaxAge),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	// Dropping SSE clients here (rather than waiting for the shutdown timeout

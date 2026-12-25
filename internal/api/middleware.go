@@ -2,10 +2,15 @@ package api
 
 import (
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+
 	"github.com/tetedu/tuitio-backend/internal/log"
+	"github.com/tetedu/tuitio-backend/internal/telemetry"
 )
 
 // statusRecorder captures the response status so the access log can report it.
@@ -46,6 +51,23 @@ func (s *Server) RequestIDMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// TracingMiddleware starts an OTel server span for each request so the
+// RPC→indexer→store call chain is visible in a connected collector.
+func (s *Server) TracingMiddleware(next http.Handler) http.Handler {
+	tracer := telemetry.Tracer("api")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, span := tracer.Start(r.Context(), r.Method+" "+r.URL.Path)
+		defer span.End()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r.WithContext(ctx))
+		span.SetAttributes(
+			semconv.HTTPRequestMethodKey.String(r.Method),
+			attribute.String("http.route", r.URL.Path),
+			semconv.HTTPResponseStatusCodeKey.Int(rec.status),
+		)
+	})
+}
+
 // SecurityHeadersMiddleware sets a standard set of hardening headers on every
 // response so a browser client gets safe defaults even if it never checks
 // them. These are static across the whole API (there is no inline script or
@@ -63,12 +85,19 @@ func (s *Server) SecurityHeadersMiddleware(next http.Handler) http.Handler {
 }
 
 // LoggingMiddleware emits one structured line per request carrying the request
-// id, method, path, status, and duration.
+// id, method, path, status, and duration. When s.logSampleRate < 1.0,
+// successful (status < 400) requests are logged only for the sampled fraction;
+// errors are always logged regardless of the sample rate.
 func (s *Server) LoggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
+
+		isError := rec.status >= 400
+		if !isError && s.logSampleRate < 1.0 && rand.Float64() >= s.logSampleRate {
+			return
+		}
 		slog.Default().InfoContext(r.Context(), "http request",
 			"method", r.Method,
 			"path", r.URL.Path,

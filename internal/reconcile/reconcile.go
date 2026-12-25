@@ -292,3 +292,90 @@ func describeGrantDrift(got, want store.Grant) string {
 		return fmt.Sprintf("grant %d: field mismatch with contract state", want.GrantID)
 	}
 }
+
+// RunGrant reconciles a single grant and all its terms against contract state.
+// It is the targeted equivalent of Run for use by admin endpoints that want to
+// repair one grant without a full pass. The returned Report covers only that
+// grant.
+func RunGrant(ctx context.Context, esc EscrowSource, repo Repo, grantID uint64) (Report, error) {
+	var rep Report
+
+	onChain, err := esc.Grant(ctx, grantID)
+	if err != nil {
+		if errors.Is(err, chain.ErrNotFound) {
+			return rep, fmt.Errorf("grant %d not found on chain", grantID)
+		}
+		return rep, fmt.Errorf("read grant %d from chain: %w", grantID, err)
+	}
+	rep.GrantsChecked++
+
+	want := store.Grant{
+		GrantID:     int64(grantID),
+		Sponsor:     onChain.Sponsor,
+		Beneficiary: onChain.Beneficiary,
+		Institution: onChain.Institution,
+		Token:       onChain.Token,
+		TermAmount:  onChain.TermAmount,
+		TermsTotal:  int(onChain.TermsTotal),
+		NextTerm:    int(onChain.NextTerm),
+		Status:      chain.GrantStatusName(onChain.Status),
+		CreatedAt:   int64(onChain.CreatedAt),
+	}
+
+	got, err := repo.Grant(ctx, int64(grantID))
+	switch {
+	case err != nil:
+		rep.Drift = append(rep.Drift, fmt.Sprintf("grant %d absent from read model", grantID))
+		if err := repo.ReconcileGrant(ctx, want); err != nil {
+			return rep, fmt.Errorf("repair grant %d: %w", grantID, err)
+		}
+		rep.GrantsRepaired++
+	case !grantEqual(got, want):
+		rep.Drift = append(rep.Drift, describeGrantDrift(got, want))
+		if err := repo.ReconcileGrant(ctx, want); err != nil {
+			return rep, fmt.Errorf("repair grant %d: %w", grantID, err)
+		}
+		rep.GrantsRepaired++
+	}
+
+	dbTerms, err := repo.Terms(ctx, int64(grantID))
+	if err != nil {
+		return rep, fmt.Errorf("read terms for grant %d: %w", grantID, err)
+	}
+	byIndex := make(map[int]store.Term, len(dbTerms))
+	for _, t := range dbTerms {
+		byIndex[t.TermIndex] = t
+	}
+
+	for i := uint32(0); i < onChain.TermsTotal; i++ {
+		chainTerm, err := esc.Term(ctx, grantID, i)
+		if err != nil {
+			if errors.Is(err, chain.ErrNotFound) {
+				continue
+			}
+			return rep, fmt.Errorf("read grant %d term %d: %w", grantID, i, err)
+		}
+		rep.TermsChecked++
+
+		wantTerm := store.Term{
+			GrantID:      int64(grantID),
+			TermIndex:    int(i),
+			Status:       chain.TermStatusName(chainTerm.Status),
+			AttestedAt:   int64(chainTerm.AttestedAt),
+			ReleaseAfter: int64(chainTerm.ReleaseAfter),
+		}
+		gotTerm, present := byIndex[int(i)]
+		if present && termEqual(gotTerm, wantTerm) {
+			continue
+		}
+		rep.Drift = append(rep.Drift, fmt.Sprintf(
+			"grant %d term %d: read model %q, chain %q",
+			grantID, i, statusOf(gotTerm, present), wantTerm.Status))
+		if err := repo.ReconcileTerm(ctx, wantTerm); err != nil {
+			return rep, fmt.Errorf("repair grant %d term %d: %w", grantID, i, err)
+		}
+		rep.TermsRepaired++
+	}
+
+	return rep, nil
+}

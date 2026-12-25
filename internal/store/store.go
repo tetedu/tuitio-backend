@@ -171,6 +171,24 @@ CREATE TABLE IF NOT EXISTS activity (
 );
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_xdr TEXT;
 CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
+-- Added for reorg tombstone support; ALTER keeps existing deployments working.
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS tombstoned BOOLEAN NOT NULL DEFAULT FALSE;
+-- Added for raw-XDR auditability (#77); ALTER keeps existing deployments working.
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS raw_xdr JSONB;
+
+-- Events that could not be decoded are persisted here so they can be
+-- inspected and replayed rather than silently dropped forever.
+CREATE TABLE IF NOT EXISTS dead_letter_events (
+    id          BIGSERIAL PRIMARY KEY,
+    ledger      BIGINT NOT NULL,
+    tx_hash     TEXT NOT NULL,
+    contract_id TEXT NOT NULL,
+    raw_topic   TEXT NOT NULL,
+    raw_value   TEXT NOT NULL,
+    decode_error TEXT NOT NULL,
+    seen_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS dead_letter_ledger_idx ON dead_letter_events (ledger DESC);
 
 -- Covering indexes for the hot list queries: GrantsPage filters on sponsor,
 -- institution and status (singly or combined) and always orders by grant_id
@@ -518,6 +536,16 @@ func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contra
 	return err
 }
 
+// RecordDeadLetter persists an event that failed to decode so it can be
+// inspected and replayed rather than silently dropped.
+func (s *Store) RecordDeadLetter(ctx context.Context, ledger int64, txHash, contractID, rawTopic, rawValue, decodeError string) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO dead_letter_events (ledger, tx_hash, contract_id, raw_topic, raw_value, decode_error)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		ledger, txHash, contractID, rawTopic, rawValue, decodeError)
+	return err
+}
+
 // ----- read model types ------------------------------------------------------
 
 type Institution struct {
@@ -780,13 +808,24 @@ func (s *Store) DueTerms(ctx context.Context, now int64, limit int) ([]DueTerm, 
 	return out, rows.Err()
 }
 
+// Tombstone marks activity rows at or above fromLedger as invalidated by a
+// chain reorg. Tombstoned rows are hidden from the Activity query but kept for
+// audit purposes. It is safe to call with fromLedger beyond the highest
+// recorded ledger; that is a no-op.
+func (s *Store) Tombstone(ctx context.Context, fromLedger int64) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE activity SET tombstoned = TRUE WHERE ledger >= $1 AND NOT tombstoned`,
+		fromLedger)
+	return err
+}
+
 func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 	if limit < 1 || limit > 200 {
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT ledger, tx_hash, contract, event, payload, seen_at, event_xdr
-		FROM activity ORDER BY ledger DESC, seen_at DESC LIMIT $1`, limit)
+		FROM activity WHERE NOT tombstoned ORDER BY ledger DESC, seen_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
