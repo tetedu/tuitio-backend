@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/tetedu/tuitio-backend/internal/activity"
+	"github.com/tetedu/tuitio-backend/internal/buildinfo"
 	"github.com/tetedu/tuitio-backend/internal/chain"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/store"
@@ -72,6 +74,29 @@ type Server struct {
 
 	admins           []adminIdentity
 	triggerReconcile func() bool
+
+	// version and commit identify the running build, reported by the service
+	// descriptor and by both health probes. They default to the values the
+	// linker put in internal/buildinfo.
+	version string
+	commit  string
+}
+
+// withBuildInfo adds the running build's identity to a probe response. A probe
+// is the one endpoint reachable on a deployment nobody can otherwise inspect,
+// so "which build is this?" has to be answerable from it.
+func (s *Server) withBuildInfo(body map[string]any) map[string]any {
+	body["version"] = s.version
+	body["commit"] = s.commit
+	return body
+}
+
+// WithBuildInfo overrides the reported build identity. Tests use it to assert
+// on fixed values; the defaults come from the linker.
+func (s *Server) WithBuildInfo(version, commit string) *Server {
+	s.version = version
+	s.commit = commit
+	return s
 }
 
 type grantStateReader interface {
@@ -97,6 +122,7 @@ type apiStore interface {
 	TermDetail(context.Context, int64, int) (store.TermDetail, error)
 	GrantActivity(context.Context, int64) ([]store.Activity, error)
 	ActivityPage(context.Context, string, int) ([]store.Activity, string, error)
+	ActivityAfter(ctx context.Context, afterID int64, contract, event string, limit int) ([]store.Activity, error)
 	CachedStats(context.Context, time.Duration) (store.Stats, error)
 	Stats(context.Context) (store.Stats, error)
 	IndexerStatus(context.Context) (store.IndexerStatus, error)
@@ -141,6 +167,8 @@ func New(st *store.Store) *Server {
 func newServer(st apiStore) *Server {
 	return &Server{
 		store:               st,
+		version:             buildinfo.Version,
+		commit:              buildinfo.Commit,
 		readyMaxStale:       defaultReadyMaxStale,
 		readyMaxLag:         defaultReadyMaxLag,
 		statsCacheTTL:       defaultStatsCacheTTL,
@@ -433,6 +461,8 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		},
 		"app":        "https://tuitio-frontend.vercel.app",
 		"repository": "https://github.com/tetedu/tuitio-backend",
+		"version":    s.version,
+		"commit":     s.commit,
 	})
 }
 
@@ -441,7 +471,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 // instance that fails liveness, and a restart cannot fix an unreachable
 // database, so that condition is reported by /readyz instead.
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, s.withBuildInfo(map[string]any{"status": "ok"}))
 }
 
 // healthRPC reports whether the Soroban RPC endpoint is reachable, distinct
@@ -473,12 +503,12 @@ func (s *Server) healthRPC(w http.ResponseWriter, r *http.Request) {
 // at most readyMaxLag ledgers.
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not ready", "reason": "store not ready"})
+		writeJSON(w, http.StatusServiceUnavailable, s.withBuildInfo(map[string]any{"status": "not ready", "reason": "store not ready"}))
 		return
 	}
 	st, err := s.store.IndexerStatus(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not ready", "reason": "database unavailable"})
+		writeJSON(w, http.StatusServiceUnavailable, s.withBuildInfo(map[string]any{"status": "not ready", "reason": "database unavailable"}))
 		return
 	}
 	body := map[string]any{"lag_ledgers": st.LagLedgers, "stale_seconds": st.StaleSeconds}
@@ -1106,14 +1136,39 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 // carries the same shape as the rows returned by GET /api/activity, so a client
 // can fall back to polling the identical contract. The connection closes when
 // the client disconnects or the server shuts down.
+//
+// Optional ?contract= and ?event= query params filter both live and replayed
+// events to exact matches. When a reconnect carries the standard Last-Event-ID
+// header, every missed row after that id is replayed from the store (with the
+// same filters applied) before live delivery continues. Every frame is tagged
+// with an id: line so the client can send it back as Last-Event-ID next time.
 func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
-	if !allowQueryParams(w, r) {
+	if !allowQueryParams(w, r, "contract", "event") {
 		return
 	}
 	if s.broker == nil {
 		writeError(w, http.StatusServiceUnavailable, "live activity stream is disabled")
 		return
 	}
+
+	contract := r.URL.Query().Get("contract")
+	eventName := r.URL.Query().Get("event")
+
+	// Absent resume header means "start from now"; -1 is below every row id, so
+	// it also reads as "replay nothing". A header that is present but not a
+	// non-negative integer is the client's mistake, and it has to be refused
+	// before any stream header goes out — once the response is an event stream
+	// there is no status code left to send.
+	lastID := int64(-1)
+	if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "Last-Event-ID must be a non-negative integer")
+			return
+		}
+		lastID = parsed
+	}
+
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
@@ -1124,8 +1179,21 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, r, "disable stream write deadline", err)
 		return
 	}
-	ch, cancel := s.broker.Subscribe()
+	// Subscribe before the replay is read, so an event published between the
+	// two is buffered rather than lost: the id dedupe below drops it if the
+	// replay already carried it.
+	ch, cancel := s.broker.SubscribeFiltered(activityMatcher(contract, eventName))
 	defer cancel()
+
+	var replay []activity.Event
+	if lastID >= 0 {
+		var err error
+		replay, err = s.replayActivity(r.Context(), lastID, contract, eventName)
+		if err != nil {
+			writeInternal(w, r, "replay activity", err)
+			return
+		}
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1140,6 +1208,31 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	lastSent := lastID
+	send := func(ev activity.Event) bool {
+		if ev.ID <= lastSent {
+			return true
+		}
+		frame, err := encodeSSE(ev)
+		if err != nil {
+			return true
+		}
+		// Write the whole SSE frame in one call so a failed write is caught:
+		// a broken connection should end the stream and release the broker
+		// subscription now, not spin until the request context cancels.
+		if _, err := w.Write(frame); err != nil {
+			return false
+		}
+		flusher.Flush()
+		lastSent = ev.ID
+		return true
+	}
+	for _, ev := range replay {
+		if !send(ev) {
+			return
+		}
+	}
+
 	ctx := r.Context()
 	for {
 		select {
@@ -1149,16 +1242,7 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			data, err := json.Marshal(ev)
-			if err != nil {
-				continue
-			}
-			// Write the whole SSE frame in one call so a failed write is caught:
-			// a broken connection should end the stream and release the broker
-			// subscription now, not spin until the request context cancels.
-			frame := append([]byte("data: "), data...)
-			frame = append(frame, '\n', '\n')
-			if _, err := w.Write(frame); err != nil {
+			if !send(ev) {
 				return
 			}
 			logActivityCorrelation(ctx, "activity event streamed",
@@ -1351,4 +1435,73 @@ func writeInternal(w http.ResponseWriter, r *http.Request, op string, err error)
 		return
 	}
 	writeError(w, http.StatusInternalServerError, "internal error")
+}
+
+// activityReplayLimit caps how many stored rows one reconnect replays. A
+// client that has been away long enough to miss more than this is better
+// served by GET /api/activity, which paginates.
+const activityReplayLimit = 500
+
+// activityMatcher builds the predicate the live subscription filters on.
+// Empty means "any", and both filters must match when both are given, which is
+// the same rule ActivityAfter applies to the replayed rows — a stream has to
+// deliver one feed, not two with different membership.
+func activityMatcher(contract, event string) func(activity.Event) bool {
+	if contract == "" && event == "" {
+		return nil
+	}
+	return func(ev activity.Event) bool {
+		if contract != "" && ev.Contract != contract {
+			return false
+		}
+		if event != "" && ev.Event != event {
+			return false
+		}
+		return true
+	}
+}
+
+// replayActivity returns the stored feed rows newer than afterID, oldest
+// first, so a reconnecting client is handed what it missed before live
+// delivery resumes. With no store there is nothing to replay and the stream
+// still serves live events.
+func (s *Server) replayActivity(ctx context.Context, afterID int64, contract, event string) ([]activity.Event, error) {
+	if s.store == nil {
+		return nil, nil
+	}
+	rows, err := s.store.ActivityAfter(ctx, afterID, contract, event, activityReplayLimit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]activity.Event, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, activity.Event{
+			ID:       row.ID,
+			Ledger:   row.Ledger,
+			TxHash:   row.TxHash,
+			Contract: row.Contract,
+			Event:    row.Event,
+			Payload:  row.Payload,
+			SeenAt:   row.SeenAt,
+		})
+	}
+	return out, nil
+}
+
+// encodeSSE renders one event as a Server-Sent Events frame. The id: line is
+// what a client echoes back as Last-Event-ID, and the data: line carries the
+// same JSON shape as a row from GET /api/activity so a client can fall back to
+// polling without a second parser. The payload is compact JSON, which has no
+// newline to break the single-line data: field.
+func encodeSSE(ev activity.Event) ([]byte, error) {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return nil, err
+	}
+	var frame bytes.Buffer
+	fmt.Fprintf(&frame, "id: %d\n", ev.ID)
+	frame.WriteString("data: ")
+	frame.Write(data)
+	frame.WriteString("\n\n")
+	return frame.Bytes(), nil
 }

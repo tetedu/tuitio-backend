@@ -312,7 +312,13 @@ CREATE TABLE IF NOT EXISTS activity (
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_xdr TEXT;
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS ledger_closed_at TIMESTAMPTZ;
+-- A monotonic id for the live activity stream. event_key is the primary key
+-- and is a content hash, so it gives no ordering; Server-Sent Events need a
+-- cursor a client can hand back as Last-Event-ID to replay what it missed.
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS id BIGSERIAL;
+CREATE UNIQUE INDEX IF NOT EXISTS activity_id_idx ON activity (id);
 CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
+CREATE INDEX IF NOT EXISTS activity_replay_idx ON activity (id, contract, event);
 CREATE INDEX IF NOT EXISTS activity_grant_id_idx
     ON activity ((payload->>'GrantID'), ledger, event_id);
 
@@ -740,10 +746,15 @@ func (s *Store) ReconcileInstitution(ctx context.Context, i Institution) error {
 // RecordActivity writes an event to the audit feed, keyed by a hash of its
 // identity so replays are no-ops. The optional eventXDR preserves the raw
 // envelope so any decoding can be re-derived and audited later.
-func (s *Store) RecordActivity(ctx context.Context, ledger int64, eventID, txHash, contract, event string, payload any, eventXDR string, ledgerClosedAt time.Time) error {
+//
+// It returns the row's monotonic id and whether this call was the one that
+// created it. A caller that fans the event out to live subscribers needs both:
+// the id so a client can replay from it, and the flag so a re-indexed ledger
+// does not publish the same event twice.
+func (s *Store) RecordActivity(ctx context.Context, ledger int64, eventID, txHash, contract, event string, payload any, eventXDR string, ledgerClosedAt time.Time) (int64, bool, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	key := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%s|%s", ledger, txHash, contract, event, raw)))
 	var xdrVal *string
@@ -754,14 +765,62 @@ func (s *Store) RecordActivity(ctx context.Context, ledger int64, eventID, txHas
 	if !ledgerClosedAt.IsZero() {
 		closedAtVal = &ledgerClosedAt
 	}
-	_, err = s.currentPool().Exec(ctx, `
+	// DO UPDATE rather than DO NOTHING so the statement always returns a row,
+	// which is what makes the id available for a duplicate too. xmax is zero
+	// only on a freshly inserted row, so it distinguishes the two outcomes.
+	var id int64
+	var inserted bool
+	err = s.currentPool().QueryRow(ctx, `
 		INSERT INTO activity (event_key, event_id, ledger, ledger_closed_at, tx_hash, contract, event, payload, event_xdr)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (event_key) DO UPDATE SET
 			event_id = CASE WHEN activity.event_id = '' THEN EXCLUDED.event_id ELSE activity.event_id END,
-			ledger_closed_at = COALESCE(activity.ledger_closed_at, EXCLUDED.ledger_closed_at)`,
-		hex.EncodeToString(key[:]), eventID, ledger, closedAtVal, txHash, contract, event, raw, xdrVal)
-	return err
+			ledger_closed_at = COALESCE(activity.ledger_closed_at, EXCLUDED.ledger_closed_at)
+		RETURNING id, (xmax = 0)`,
+		hex.EncodeToString(key[:]), eventID, ledger, closedAtVal, txHash, contract, event, raw, xdrVal).
+		Scan(&id, &inserted)
+	if err != nil {
+		return 0, false, err
+	}
+	return id, inserted, nil
+}
+
+// RecordActivityEvent records an event that carries no RPC event id and no
+// ledger close time, which is everything written outside the indexer's own
+// ingest path. It is RecordActivity with those two omitted.
+func (s *Store) RecordActivityEvent(ctx context.Context, ledger int64, txHash, contract, event string, payload any, eventXDR string) (int64, bool, error) {
+	return s.RecordActivity(ctx, ledger, "", txHash, contract, event, payload, eventXDR, time.Time{})
+}
+
+// ActivityAfter returns feed rows with an id above afterID, oldest first, so a
+// reconnecting stream client can be handed exactly what it missed. Empty
+// contract or event mean "any"; limit is clamped the same way the feed is.
+func (s *Store) ActivityAfter(ctx context.Context, afterID int64, contract, event string, limit int) ([]Activity, error) {
+	if limit < 1 || limit > 500 {
+		limit = 500
+	}
+	rows, err := s.currentPool().Query(ctx, `
+		SELECT id, event_id, ledger, ledger_closed_at, tx_hash, contract, event, payload, seen_at, event_xdr
+		FROM activity
+		WHERE id > $1
+		  AND ($2 = '' OR contract = $2)
+		  AND ($3 = '' OR event = $3)
+		ORDER BY id
+		LIMIT $4`, afterID, contract, event, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Activity
+	for rows.Next() {
+		var a Activity
+		if err := rows.Scan(&a.ID, &a.EventID, &a.Ledger, &a.LedgerClosedAt, &a.TxHash,
+			&a.Contract, &a.Event, &a.Payload, &a.SeenAt, &a.EventXDR); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 // RecordDeadLetter persists an event that failed to decode, raw payload and
@@ -937,6 +996,9 @@ type DueTerm struct {
 }
 
 type Activity struct {
+	// ID is the feed's monotonic cursor, surfaced so a Server-Sent Events
+	// client can hand it back as Last-Event-ID.
+	ID             int64           `json:"id"`
 	EventID        string          `json:"event_id,omitempty"`
 	Ledger         int64           `json:"ledger"`
 	LedgerClosedAt *time.Time      `json:"ledger_closed_at,omitempty"`

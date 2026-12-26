@@ -394,7 +394,8 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		}
 		// GrantCreated arrives without a timestamp; use the attested-free
 		// fields as-is. The activity row keeps the raw payload.
-		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.ID, ev.TxHash, ev.ContractID, name, decoded, ev.Value, ledgerClosedAt); err != nil {
+		id, inserted, err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.ID, ev.TxHash, ev.ContractID, name, decoded, ev.Value, ledgerClosedAt)
+		if err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
 		}
@@ -404,9 +405,13 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 			"contract", ev.ContractID,
 			"event", name,
 		)
-		if ix.broker != nil {
+		// Only a row this call created is news. Re-indexing a ledger rewrites
+		// the same rows, and republishing them would show a connected client
+		// the same event twice.
+		if ix.broker != nil && inserted {
 			if raw, mErr := json.Marshal(decoded); mErr == nil {
 				ix.broker.Publish(activity.Event{
+					ID:       id,
 					Ledger:   int64(ev.Ledger),
 					TxHash:   ev.TxHash,
 					Contract: ev.ContractID,

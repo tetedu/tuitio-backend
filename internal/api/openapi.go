@@ -390,9 +390,17 @@ func apiPathItems(prefix, opSuffix string, deprecated bool) map[string]any {
 				map[string]any{"200": responseRef("ActivityPage"), "400": errorResponse()}),
 		},
 		prefix + "/activity/stream": map[string]any{
-			"get": op("streamActivity", "Server-Sent Events stream of live indexed activity", nil,
+			"get": op("streamActivity", "Server-Sent Events stream of live indexed activity",
+				[]map[string]any{
+					queryParam("contract", "Only stream events from this contract id"),
+					queryParam("event", "Only stream events with this name"),
+					headerParam("Last-Event-ID",
+						"Id of the last event the client received. The stream replays what "+
+							"it missed from that id before going live."),
+				},
 				map[string]any{
 					"200": streamOK,
+					"400": errorResponse(),
 					"503": errorResponse(),
 				}),
 		},
@@ -556,8 +564,12 @@ func openAPISchemas() map[string]any {
 			},
 		},
 		"Status": map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"status": str()},
+			"type": "object",
+			"properties": map[string]any{
+				"status":  str(),
+				"version": str(),
+				"commit":  str(),
+			},
 		},
 		"Readiness": map[string]any{
 			"type": "object",
@@ -566,6 +578,8 @@ func openAPISchemas() map[string]any {
 				"reason":        str(),
 				"lag_ledgers":   integer64(),
 				"stale_seconds": nullable("integer", "int64"),
+				"version":       str(),
+				"commit":        str(),
 			},
 		},
 		"ServiceDescriptor": map[string]any{
@@ -577,6 +591,8 @@ func openAPISchemas() map[string]any {
 				"endpoints":   map[string]any{"type": "array", "items": str()},
 				"app":         str(),
 				"repository":  str(),
+				"version":     str(),
+				"commit":      str(),
 			},
 		},
 		"Institution": map[string]any{
@@ -1029,6 +1045,16 @@ func pageOf(ref string) map[string]any {
 			"next_cursor": map[string]any{"type": "string"},
 			"next_url":    map[string]any{"type": "string", "format": "uri-reference"},
 		},
+	}
+}
+
+func headerParam(name, desc string) map[string]any {
+	return map[string]any{
+		"name":        name,
+		"in":          "header",
+		"required":    false,
+		"description": desc,
+		"schema":      map[string]any{"type": "string"},
 	}
 }
 

@@ -15,7 +15,7 @@ func TestStatsTimeseriesHandler(t *testing.T) {
 	st := newTestStoreOnPort(t, 9884)
 	ctx := context.Background()
 	for i, ev := range []string{"term_released", "term_released", "term_disputed", "term_refunded"} {
-		if err := st.RecordActivity(ctx, int64(10+i), "evt"+string(rune('a'+i)), "tx"+string(rune('a'+i)), "escrow", ev, map[string]int{"i": i}, "", time.Time{}); err != nil {
+		if _, _, err := st.RecordActivity(ctx, int64(10+i), "evt"+string(rune('a'+i)), "tx"+string(rune('a'+i)), "escrow", ev, map[string]int{"i": i}, "", time.Time{}); err != nil {
 			t.Fatalf("record activity: %v", err)
 		}
 	}
