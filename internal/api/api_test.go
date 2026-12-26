@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1200,8 +1201,11 @@ func TestActivityStreamDeliversEvent(t *testing.T) {
 func TestActivityStreamThroughFullChain(t *testing.T) {
 	oldLogger := log.Default()
 	defer log.SetDefault(oldLogger)
-	var logs bytes.Buffer
-	log.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	// The handler logs from the streaming goroutine, so the test reads this
+	// buffer while another goroutine writes it. bytes.Buffer is not safe for
+	// that.
+	logs := &syncBuffer{}
+	log.SetDefault(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 
 	broker := activity.NewBroker(16)
 	srv := &Server{store: nil, broker: broker}
@@ -1256,16 +1260,46 @@ func TestActivityStreamThroughFullChain(t *testing.T) {
 	if got := resp.Header.Get("X-Request-Id"); got != "trace-activity-9" {
 		t.Errorf("response request id = %q, want trace-activity-9", got)
 	}
+	// The data line is written before the log record, so the log may not be
+	// there yet when the scanner above returns. Wait for it rather than
+	// reading once and calling a timing difference a failure.
 	for _, field := range []string{
 		`"request_id":"trace-activity-9"`,
 		`"tx_hash":"0xdef"`,
 		`"msg":"activity event streamed"`,
 	} {
-		if !bytes.Contains(logs.Bytes(), []byte(field)) {
-			t.Errorf("correlated activity log missing %s: %s", field, logs.String())
+		wait := time.After(3 * time.Second)
+		for !bytes.Contains(logs.Bytes(), []byte(field)) {
+			select {
+			case <-wait:
+				t.Errorf("correlated activity log missing %s: %s", field, logs.String())
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
 		}
 	}
 }
+
+// syncBuffer is a bytes.Buffer safe for a reader and a writer on different
+// goroutines, for tests that assert on logs a handler writes while streaming.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
+
+func (b *syncBuffer) String() string { return string(b.Bytes()) }
 
 // failingWriter is a Flusher-capable ResponseWriter whose writes fail after a
 // set number of successes, standing in for a client that disconnected
