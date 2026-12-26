@@ -12,8 +12,6 @@ import (
 
 // statusRecorder is an alias for the shared httpx wrapper, which records the
 // response status code while preserving Flusher, Hijacker and ReadFrom.
-type statusRecorder = httpx.ResponseWriter
-
 // RequestIDMiddleware assigns (or forwards) a request id, stores it in the
 // request context, and echoes it back as the X-Request-Id header so clients can
 // correlate their request with server-side logs.

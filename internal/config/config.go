@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -27,17 +28,37 @@ type Config struct {
 	AccessLogSampleRate      float64 // fraction of successful requests the access log records; errors always log
 	DBMaxConns               int32
 	DBMaxConnLifetimeSeconds int
-	RPCTLSPins               string
-	RPCCredentials           []string
-	APISigningKeys           []string
-	AdminTokens              map[string]string // identity name -> bearer token; empty = admin API disabled
-	WebhookMaxAttempts       int
-	WebhookBaseBackoffSecs   int
-	WebhookPollSeconds       int
-	AuthEnabled              bool   // require credentials on /api/*
-	AuthJWKSURL              string // RS256 JWKS endpoint; empty disables JWT
-	AuthIssuer               string // optional expected iss claim
-	AuthAudience             string // optional expected aud claim
+
+	// Per-endpoint-category request timeouts. A handler that has not finished
+	// when its category's budget elapses gets a 504 instead of holding the
+	// connection open indefinitely.
+	RequestTimeoutShort  time.Duration // simple lookups (health, single row)
+	RequestTimeoutMedium time.Duration // list queries
+	RequestTimeoutLong   time.Duration // exports and analytics aggregates
+
+	// SoftDeleteRetentionSeconds is how long a soft-deleted grant or institution
+	// is kept before the automatic purge removes it for good. 0 disables purge.
+	SoftDeleteRetentionSeconds int
+
+	// WebhookURL, when set, receives every indexed activity as a JSON POST.
+	// WebhookQueueSize bounds the in-memory delivery queue.
+	WebhookURL       string
+	WebhookQueueSize int
+
+	// AdminToken, when set, is required as a bearer token on /api/admin routes.
+	// Empty leaves them open (development only).
+	AdminToken             string
+	RPCTLSPins             string
+	RPCCredentials         []string
+	APISigningKeys         []string
+	AdminTokens            map[string]string // identity name -> bearer token; empty = admin API disabled
+	WebhookMaxAttempts     int
+	WebhookBaseBackoffSecs int
+	WebhookPollSeconds     int
+	AuthEnabled            bool   // require credentials on /api/*
+	AuthJWKSURL            string // RS256 JWKS endpoint; empty disables JWT
+	AuthIssuer             string // optional expected iss claim
+	AuthAudience           string // optional expected aud claim
 }
 
 // Load reads configuration and fails fast on anything missing or malformed.
@@ -154,6 +175,41 @@ func Load() (Config, error) {
 	}
 	c.DBMaxConnLifetimeSeconds = dbMaxLife
 
+	short, err := parseMillisEnv("REQUEST_TIMEOUT_SHORT_MS", 2000)
+	if err != nil {
+		return c, err
+	}
+	c.RequestTimeoutShort = time.Duration(short) * time.Millisecond
+
+	medium, err := parseMillisEnv("REQUEST_TIMEOUT_MEDIUM_MS", 5000)
+	if err != nil {
+		return c, err
+	}
+	c.RequestTimeoutMedium = time.Duration(medium) * time.Millisecond
+
+	long, err := parseMillisEnv("REQUEST_TIMEOUT_LONG_MS", 30000)
+	if err != nil {
+		return c, err
+	}
+	c.RequestTimeoutLong = time.Duration(long) * time.Millisecond
+
+	// Default retention is 30 days: long enough to notice and restore an
+	// accidental deletion, short enough that purged rows do not accumulate.
+	retention, err := strconv.Atoi(getenv("SOFT_DELETE_RETENTION_SECONDS", "2592000"))
+	if err != nil || retention < 0 {
+		return c, fmt.Errorf("SOFT_DELETE_RETENTION_SECONDS must be a non-negative integer (seconds)")
+	}
+	c.SoftDeleteRetentionSeconds = retention
+
+	c.AdminToken = os.Getenv("ADMIN_TOKEN")
+
+	c.WebhookURL = os.Getenv("WEBHOOK_URL")
+	webhookSize, err := strconv.Atoi(getenv("WEBHOOK_QUEUE_SIZE", "1000"))
+	if err != nil || webhookSize < 1 {
+		return c, fmt.Errorf("WEBHOOK_QUEUE_SIZE must be a positive integer")
+	}
+	c.WebhookQueueSize = webhookSize
+
 	c.AdminTokens, err = parseAdminTokens(os.Getenv("ADMIN_TOKENS"))
 	if err != nil {
 		return c, err
@@ -192,6 +248,15 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("AUTH_JWKS_URL must be an http(s) URL")
 	}
 	return c, nil
+}
+
+// parseMillisEnv reads a positive timeout in milliseconds.
+func parseMillisEnv(key string, fallback int) (int, error) {
+	n, err := strconv.Atoi(getenv(key, strconv.Itoa(fallback)))
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("%s must be a positive integer (milliseconds)", key)
+	}
+	return n, nil
 }
 
 // AuthMode describes how /api/* is protected, for the boot log.

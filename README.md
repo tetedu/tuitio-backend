@@ -54,6 +54,15 @@ them into a Postgres read model the frontend can query.
 | `GET /api/stats` | protocol counters |
 | `GET /api/stats/timeseries?days=` | daily `released` / `disputed` / `refunded` term counts from the activity feed, oldest first with zeros for quiet days (`days` default 30, max 365) |
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
+| `GET /api/admin/dashboard` | operator health view: database and RPC reachability, indexer lag and staleness, reconciliation freshness, webhook queue depth, active SSE connections, soft-delete backlog, gap summary |
+| `GET /api/admin/gaps?limit=` | ledger ranges the indexer had to skip, with their recovery outcome |
+| `GET /api/admin/grants/deleted?limit=` | soft-deleted grants pending restore or purge |
+| `DELETE /api/admin/grants/{id}` | soft-delete a grant (recoverable, then purged after the retention period) |
+| `POST /api/admin/grants/{id}/restore` | restore a soft-deleted grant |
+| `GET /api/admin/institutions/deleted?limit=` | soft-deleted institutions pending restore or purge |
+| `DELETE /api/admin/institutions/{address}` | soft-delete an institution |
+| `POST /api/admin/institutions/{address}/restore` | restore a soft-deleted institution |
+| `POST /api/admin/purge?retention_seconds=` | permanently remove soft-deleted rows past retention |
 | `POST /api/admin/reconcile` | admin: start a reconciliation pass in the background (`202` with `started` or `already_running`) |
 | `GET /api/admin/audit?limit=&cursor=` | admin: the audit trail, newest first, keyset-paginated on `id` |
 | `POST /api/webhooks` | register a callback URL for grant state changes (returns the signing secret once) |
@@ -324,7 +333,39 @@ it depends only on contract state, an empty database is rebuilt completely —
 which is the recovery path when history has aged out of the RPC entirely.
 
 Check `GET /api/indexer` for whether a gap was skipped and when the last
-reconciliation ran.
+reconciliation ran. Before reconciliation, the indexer reads the skipped range
+back: on a range error it backfills only `[cursor+1, oldest-1]`, records the gap
+in `indexer_gaps`, logs it, and increments `tuitio_indexer_gaps_total{outcome}`.
+A reconciliation pass is only triggered when that backfill could not read the
+whole range. `GET /api/admin/gaps` lists the recorded gaps.
+
+## Request timeouts
+
+Every route falls into one of three categories, each with its own budget from
+the environment: **short** (probes, single-row lookups), **medium** (list
+queries) and **long** (aggregates and admin routes). A handler that overruns its
+budget is answered with `504` and a JSON body naming the category and the
+budget, and the timeout is counted in
+`tuitio_http_request_timeouts_total{category}`. The SSE stream at
+`/api/activity/stream` has no deadline, because it is meant to stay open.
+
+## Soft delete
+
+Grants and institutions are deleted by stamping `deleted_at`, never by removing
+the row. Every normal query filters `deleted_at IS NULL`, so a deleted row
+disappears from the API at once while its data stays available for restore
+through the admin routes. A background loop purges rows whose stamp is older
+than `SOFT_DELETE_RETENTION_SECONDS` (default 30 days), deleting the terms of a
+purged grant in the same transaction. When `ADMIN_TOKEN` is set, every
+`/api/admin` route requires `Authorization: Bearer <token>`.
+
+## Webhooks
+
+With `WEBHOOK_URL` set, the indexer queues each recorded activity and a
+background sender POSTs it as JSON, retrying twice with a short backoff. The
+queue is bounded by `WEBHOOK_QUEUE_SIZE`, drops (and counts) deliveries when it
+is full, and reports its depth on the admin dashboard. With no URL the queue is
+disabled and costs nothing.
 
 ## Architecture
 
@@ -356,6 +397,13 @@ chain tip before `/readyz` reports not-ready, default 120, 0 to disable),
 `DB_CONNECT_MAX_WAIT_SECONDS` (how long to retry the initial
 database connection on boot before exiting, so a database that is still waking
 or was just recreated does not crash-loop the service; default 60, 0 to fail
+fast), `REQUEST_TIMEOUT_SHORT_MS` / `REQUEST_TIMEOUT_MEDIUM_MS` /
+`REQUEST_TIMEOUT_LONG_MS` (per-category request budgets, default 2000 / 5000 /
+30000), `SOFT_DELETE_RETENTION_SECONDS` (how long a soft-deleted row is kept
+before purge, default 30 days, 0 disables the automatic purge), `ADMIN_TOKENS`
+(comma-separated `name:token` admin identities; empty disables the admin
+API), and `WEBHOOK_URL` / `WEBHOOK_QUEUE_SIZE`
+(optional outbound webhook delivery and its queue bound).
 fast), `RECONCILE_INTERVAL` (seconds between automatic full reconciliation
 passes, independent of gap detection, so drift self-heals on a schedule
 instead of only after a skipped-history gap; default 0 disables the periodic

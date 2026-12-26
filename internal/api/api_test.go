@@ -681,8 +681,8 @@ func TestReadyzReflectsIndexerProgress(t *testing.T) {
 	expectNotReady("database unavailable")
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-	if rec.Code != http.StatusOK {
-		t.Errorf("healthz with the database down = %d, want 200", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("healthz with the database down = %d, want 503", rec.Code)
 	}
 }
 

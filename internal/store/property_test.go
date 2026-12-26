@@ -47,7 +47,13 @@ func TestPropertyGrantRoundTrip(t *testing.T) {
 
 	prop := func(seed int64) bool {
 		r := rand.New(rand.NewSource(seed))
+		inst := testfixtures.RandomInstitution(r)
 		want := testfixtures.RandomGrant(r)
+		want.Institution = inst.Address
+		if err := st.ReconcileInstitution(ctx, inst); err != nil {
+			t.Logf("reconcile institution %s: %v", inst.Address, err)
+			return false
+		}
 		if err := st.ReconcileGrant(ctx, want); err != nil {
 			t.Logf("reconcile grant %d: %v", want.GrantID, err)
 			return false
@@ -109,8 +115,14 @@ func TestPropertyTermRoundTrip(t *testing.T) {
 
 	prop := func(seed int64) bool {
 		r := rand.New(rand.NewSource(seed))
+		inst := testfixtures.RandomInstitution(r)
 		grant := testfixtures.RandomGrant(r)
+		grant.Institution = inst.Address
 		term := testfixtures.RandomTerm(r, grant.GrantID, grant.TermsTotal)
+		if err := st.ReconcileInstitution(ctx, inst); err != nil {
+			t.Logf("reconcile institution: %v", err)
+			return false
+		}
 		if err := st.ReconcileGrant(ctx, grant); err != nil {
 			t.Logf("reconcile grant: %v", err)
 			return false
@@ -164,12 +176,12 @@ func TestPropertyApplyIsIdempotentOnReplay(t *testing.T) {
 			return false
 		}
 		ids := appliedGrantIDs(events)
-		firstGrants, firstTerms := snapshot(t, st, ids)
+		firstGrants, firstTerms := snapshot(ctx, t, st, ids)
 		if err := st.Apply(ctx, events, 1); err != nil {
 			t.Logf("replay: %v", err)
 			return false
 		}
-		secondGrants, secondTerms := snapshot(t, st, ids)
+		secondGrants, secondTerms := snapshot(ctx, t, st, ids)
 		if !reflect.DeepEqual(firstGrants, secondGrants) {
 			t.Logf("grant rows changed on replay")
 			return false
@@ -197,9 +209,8 @@ func appliedGrantIDs(events []store.Applied) []int64 {
 	return ids
 }
 
-func snapshot(t *testing.T, st *store.Store, ids []int64) ([]store.Grant, [][]store.Term) {
+func snapshot(ctx context.Context, t *testing.T, st *store.Store, ids []int64) ([]store.Grant, [][]store.Term) {
 	t.Helper()
-	ctx := context.Background()
 	grants := make([]store.Grant, 0, len(ids))
 	terms := make([][]store.Term, 0, len(ids))
 	for _, id := range ids {

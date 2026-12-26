@@ -11,7 +11,7 @@ import (
 // these, so every generated instance is a record the contract could produce.
 var (
 	institutionStatuses = []string{"pending", "verified", "suspended"}
-	grantStatuses       = []string{"active", "completed", "refunded"}
+	grantStatuses       = []string{"active", "completed", "cancelled"}
 	termStatuses        = []string{"pending", "attested", "released", "disputed", "refunded"}
 )
 
@@ -100,7 +100,10 @@ func RandomEvents(r *rand.Rand, n int) []store.Applied {
 		ledger++
 		events = append(events, store.Applied{
 			Event: "institution_registered", Ledger: ledger, TxHash: fmt.Sprintf("tx%d", ledger),
-			Contract: "registry", Decoded: store.UpsertInstitution(inst),
+			Contract: "registry", Decoded: store.UpsertInstitution{
+				Address: inst.Address, Payout: inst.Payout, Name: inst.Name,
+				Country: inst.Country, Status: inst.Status, RegisteredAt: inst.RegisteredAt,
+			},
 		})
 		ledger++
 		events = append(events, store.Applied{

@@ -70,18 +70,3 @@ func NewHandler(s *Server, origins []string, maxAge ...int) http.Handler {
 	handler = s.RequestIDMiddleware(handler)
 	return handler
 }
-
-type cspHandler struct{ next http.Handler }
-
-func cspMiddleware(next http.Handler) http.Handler { return &cspHandler{next: next} }
-
-func (h *cspHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	policy := "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-	if r.URL.Path == "/openapi.json" {
-		// The JSON document is not rendered; it remains restricted from all
-		// active and framing contexts.
-		policy = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
-	}
-	w.Header().Set("Content-Security-Policy", policy)
-	h.next.ServeHTTP(w, r)
-}

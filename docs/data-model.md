@@ -9,7 +9,7 @@ The Go test `TestDataModelDocsMatchSchema` compares this page's schema checksum
 with the embedded DDL, so changes to the schema require an intentional update
 to this reference. Run `go test ./internal/store` after editing either.
 
-<!-- schema-sha256: 6c312a03eaeaaf95293c28f9ad29601de9ff12731ea822d51f72acda818e365f -->
+<!-- schema-sha256: 70595556450231a0c7d7e0427ae4b92b9cd3d8cdf5c2c87692054020a2a63f18 -->
 
 ## Entity relationship diagram
 
@@ -69,6 +69,7 @@ One row per institution registered by the protocol.
 | `country` | `TEXT` | `NOT NULL` |
 | `status` | `TEXT` | `NOT NULL`; default `'pending'` |
 | `registered_at` | `BIGINT` | `NOT NULL`; default `0` |
+| `deleted_at` | `TIMESTAMPTZ` | Nullable; set by an admin soft delete |
 
 ### `grants`
 
@@ -87,6 +88,7 @@ address, but is not a database foreign key.
 | `next_term` | `INT` | `NOT NULL`; default `0` |
 | `status` | `TEXT` | `NOT NULL`; default `'active'` |
 | `created_at` | `BIGINT` | `NOT NULL` |
+| `deleted_at` | `TIMESTAMPTZ` | Nullable; set by an admin soft delete |
 
 ### `terms`
 
@@ -119,6 +121,22 @@ column preserves the event's raw XDR representation.
 | `seen_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
 | `event_xdr` | `TEXT` | Nullable |
 
+### `indexer_gaps`
+
+One row per ledger range the indexer had to skip. The row is written before the
+targeted backfill runs and updated with the outcome, so a crash mid-recovery
+still leaves a record of the missing history.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key; `NOT NULL` |
+| `gap_from` | `BIGINT` | `NOT NULL` |
+| `gap_to` | `BIGINT` | `NOT NULL` |
+| `status` | `TEXT` | `NOT NULL`; default `'detected'` |
+| `detected_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+| `completed_at` | `TIMESTAMPTZ` | Nullable |
+| `note` | `TEXT` | Nullable |
+
 ## Indexes
 
 Primary keys create their corresponding unique B-tree indexes. The schema also
@@ -131,6 +149,9 @@ creates these explicit indexes:
 | `grants_institution_idx` | `grants` | (`institution`, `grant_id` DESC) | Institution filter and grant ordering |
 | `grants_status_idx` | `grants` | (`status`, `grant_id` DESC) | Status filter and grant ordering |
 | `institutions_registered_idx` | `institutions` | (`registered_at` DESC, `address` DESC) | Institution keyset pagination |
+| `institutions_deleted_idx` | `institutions` | (`deleted_at`) WHERE `deleted_at IS NOT NULL` | Soft-delete review and purge |
+| `grants_deleted_idx` | `grants` | (`deleted_at`) WHERE `deleted_at IS NOT NULL` | Soft-delete review and purge |
+| `indexer_gaps_detected_idx` | `indexer_gaps` | (`detected_at` DESC) | Newest gaps first |
 
 ## Constraints and relationships
 

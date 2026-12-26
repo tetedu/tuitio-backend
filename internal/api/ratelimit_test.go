@@ -132,7 +132,9 @@ func TestRateLimitExemptPaths(t *testing.T) {
 }
 
 func TestRateLimitThroughRoutesWithCORS(t *testing.T) {
-	srv := New(nil).WithRateLimit(6000, 2)
+	// A slow refill (6/min) keeps the third request firmly over budget even on
+	// a loaded CI runner, where a 100/s bucket would refill between calls.
+	srv := New(nil).WithRateLimit(6, 2)
 	h := srv.RoutesWithCORS([]string{"https://app.example"}, 5)
 
 	do := func() *httptest.ResponseRecorder {

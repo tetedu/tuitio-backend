@@ -156,8 +156,11 @@ func checkErr(t *testing.T, op, s string, err error) {
 		return
 	}
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "22021" {
-		t.Fatalf("%s(%q): error %v, want SQLSTATE 22021", op, s, err)
+	// 22021 is "invalid byte sequence for encoding": the value was rejected as
+	// bad data. A child row whose parent was rejected the same way fails its
+	// foreign key first (23503), which also means nothing was written.
+	if !errors.As(err, &pgErr) || (pgErr.Code != "22021" && pgErr.Code != "23503") {
+		t.Fatalf("%s(%q): error %v, want SQLSTATE 22021 or 23503", op, s, err)
 	}
 }
 
@@ -345,7 +348,12 @@ func FuzzWriteParams(f *testing.F) {
 			checkErr(t, fmt.Sprintf("Apply %T", w), s, st.Apply(ctx, []Applied{{Event: s, TxHash: s, Contract: s, Decoded: w}}, 1))
 		}
 		verifyWritten(ctx, t, st, inst, grant, term)
-		checkErr(t, "Apply SetGrantStatus", s, st.Apply(ctx, []Applied{{Decoded: SetGrantStatus{GrantID: id, Status: "completed"}}}, 1))
+		// SetGrantStatus carries none of the adversarial text: the status is a
+		// fixed enum and the id is numeric, so it updates zero rows instead of
+		// rejecting the value.
+		if err := st.Apply(ctx, []Applied{{Decoded: SetGrantStatus{GrantID: id, Status: "completed"}}}, 1); err != nil {
+			t.Fatalf("Apply SetGrantStatus: %v", err)
+		}
 		verifyWritten(ctx, t, st, inst, grant, term)
 
 		// Reconciliation writes the same columns through different statements.

@@ -187,6 +187,9 @@ func openAPIPaths() map[string]any {
 			},
 		},
 	}
+	for path, item := range openAPIAdminPaths() {
+		paths[path] = item
+	}
 	// The unversioned /api/* routes are a deprecated alias of /api/v1; the
 	// versioned prefixes are the supported surface. Operation ids carry a
 	// version suffix so they stay unique across the document.
@@ -526,6 +529,102 @@ func apiPathItems(prefix, opSuffix string, deprecated bool) map[string]any {
 	return paths
 }
 
+// openAPIAdminPaths documents the operator routes: the health dashboard, the
+// skipped-ledger gap report, and the soft-delete list/delete/restore/purge
+// endpoints. Every one of them requires the admin bearer token when ADMIN_TOKEN
+// is configured.
+func openAPIAdminPaths() map[string]any {
+	bearer := adminSecurity()
+	adminErr := map[string]any{
+		"401": errorResponse(),
+		"409": errorResponse(),
+		"504": errorResponse(),
+	}
+	withAuth := func(op map[string]any) map[string]any {
+		op["security"] = bearer
+		return op
+	}
+	merge := func(base map[string]any, extra map[string]any) map[string]any {
+		for k, v := range extra {
+			base[k] = v
+		}
+		return base
+	}
+	return map[string]any{
+		"/api/admin/dashboard": map[string]any{
+			"get": withAuth(map[string]any{
+				"summary":     "Operator health dashboard (database, RPC, indexer, reconciliation, webhooks, SSE)",
+				"operationId": "getAdminDashboard",
+				"responses":   map[string]any{"200": responseRef("Dashboard"), "401": errorResponse()},
+			}),
+		},
+		"/api/admin/gaps": map[string]any{
+			"get": withAuth(map[string]any{
+				"summary":     "List detected ledger-range gaps and their recovery status",
+				"operationId": "listIndexerGaps",
+				"parameters":  []any{queryParam("limit", "Maximum number of gaps to return (1-200)")},
+				"responses":   map[string]any{"200": responseRef("Gaps"), "401": errorResponse()},
+			}),
+		},
+		"/api/admin/grants/deleted": map[string]any{
+			"get": withAuth(map[string]any{
+				"summary":     "List soft-deleted grants pending restore or purge",
+				"operationId": "listDeletedGrants",
+				"parameters":  []any{queryParam("limit", "Maximum number of grants to return (1-200)")},
+				"responses":   map[string]any{"200": responseRef("Grants"), "401": errorResponse()},
+			}),
+		},
+		"/api/admin/grants/{id}": map[string]any{
+			"delete": withAuth(map[string]any{
+				"summary":     "Soft-delete a grant (recoverable until the retention period passes)",
+				"operationId": "softDeleteGrant",
+				"parameters":  []any{pathParam("id", "Grant id")},
+				"responses":   merge(map[string]any{"200": responseRef("DeleteResult"), "404": errorResponse()}, adminErr),
+			}),
+		},
+		"/api/admin/grants/{id}/restore": map[string]any{
+			"post": withAuth(map[string]any{
+				"summary":     "Clear a grant's soft-delete stamp",
+				"operationId": "restoreGrant",
+				"parameters":  []any{pathParam("id", "Grant id")},
+				"responses":   merge(map[string]any{"200": responseRef("RestoreResult"), "404": errorResponse()}, adminErr),
+			}),
+		},
+		"/api/admin/institutions/deleted": map[string]any{
+			"get": withAuth(map[string]any{
+				"summary":     "List soft-deleted institutions pending restore or purge",
+				"operationId": "listDeletedInstitutions",
+				"parameters":  []any{queryParam("limit", "Maximum number of institutions to return (1-200)")},
+				"responses":   map[string]any{"200": responseRef("Institutions"), "401": errorResponse()},
+			}),
+		},
+		"/api/admin/institutions/{address}": map[string]any{
+			"delete": withAuth(map[string]any{
+				"summary":     "Soft-delete an institution",
+				"operationId": "softDeleteInstitution",
+				"parameters":  []any{pathParam("address", "Institution address")},
+				"responses":   merge(map[string]any{"200": responseRef("DeleteResult"), "404": errorResponse()}, adminErr),
+			}),
+		},
+		"/api/admin/institutions/{address}/restore": map[string]any{
+			"post": withAuth(map[string]any{
+				"summary":     "Clear an institution's soft-delete stamp",
+				"operationId": "restoreInstitution",
+				"parameters":  []any{pathParam("address", "Institution address")},
+				"responses":   merge(map[string]any{"200": responseRef("RestoreResult"), "404": errorResponse()}, adminErr),
+			}),
+		},
+		"/api/admin/purge": map[string]any{
+			"post": withAuth(map[string]any{
+				"summary":     "Permanently remove soft-deleted rows older than the retention period",
+				"operationId": "purgeDeleted",
+				"parameters":  []any{queryParam("retention_seconds", "Override the configured retention for this call")},
+				"responses":   map[string]any{"200": responseRef("PurgeResult"), "401": errorResponse(), "504": errorResponse()},
+			}),
+		},
+	}
+}
+
 func openAPISchemas() map[string]any {
 	str := func() map[string]any { return map[string]any{"type": "string"} }
 	integer := func() map[string]any { return map[string]any{"type": "integer"} }
@@ -584,6 +683,7 @@ func openAPISchemas() map[string]any {
 				"country":       str(),
 				"status":        str(),
 				"registered_at": integer64(),
+				"deleted_at":    nullable("string", "date-time"),
 			},
 		},
 		"InstitutionPage": pageOf("Institution"),
@@ -612,9 +712,11 @@ func openAPISchemas() map[string]any {
 				"status":        str(),
 				"created_at":    integer64(),
 				"locked_amount": integer64(),
+				"deleted_at":    nullable("string", "date-time"),
 			},
 		},
-		"Grants": arrayOf("Grant"),
+		"Grants":       arrayOf("Grant"),
+		"Institutions": arrayOf("Institution"),
 		"GrantImportInput": map[string]any{
 			"type": "object",
 			"required": []string{
@@ -924,6 +1026,128 @@ func openAPISchemas() map[string]any {
 				"last_gap_at":            nullable("string", "date-time"),
 				"last_reconcile_at":      nullable("string", "date-time"),
 				"last_reconcile_repairs": nullable("integer", "int64"),
+			},
+		},
+		"DeleteResult": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"grant_id":   nullable("integer", ""),
+				"address":    str(),
+				"deleted_at": map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"RestoreResult": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"grant_id": nullable("integer", ""),
+				"address":  str(),
+				"restored": map[string]any{"type": "boolean"},
+			},
+		},
+		"PurgeResult": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"cutoff": map[string]any{"type": "string", "format": "date-time"},
+				"result": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"grants_purged":       integer(),
+						"institutions_purged": integer(),
+						"terms_purged":        integer(),
+					},
+				},
+			},
+		},
+		"Gap": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":           integer(),
+				"from":         integer(),
+				"to":           integer(),
+				"ledgers":      integer(),
+				"status":       str(),
+				"detected_at":  map[string]any{"type": "string", "format": "date-time"},
+				"completed_at": nullable("string", "date-time"),
+				"note":         str(),
+			},
+		},
+		"Gaps": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"items": arrayOf("Gap"),
+				"summary": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"total":         integer(),
+						"open":          integer(),
+						"recovered":     integer(),
+						"partial":       integer(),
+						"unrecoverable": integer(),
+					},
+				},
+			},
+		},
+		"DashboardCheck": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"status":     str(),
+				"detail":     str(),
+				"latency_ms": nullable("integer", ""),
+			},
+		},
+		"Dashboard": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"status":       str(),
+				"generated_at": map[string]any{"type": "string", "format": "date-time"},
+				"database":     map[string]any{"$ref": "#/components/schemas/DashboardCheck"},
+				"rpc":          map[string]any{"$ref": "#/components/schemas/DashboardCheck"},
+				"indexer": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"status":        str(),
+						"detail":        str(),
+						"cursor_ledger": integer(),
+						"chain_tip":     integer(),
+						"lag_ledgers":   integer(),
+						"stale_seconds": nullable("integer", ""),
+					},
+				},
+				"reconciliation": map[string]any{"$ref": "#/components/schemas/DashboardCheck"},
+				"webhook": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"enabled":              map[string]any{"type": "boolean"},
+						"delivery_queue_depth": integer(),
+						"queued_total":         integer(),
+						"delivered_total":      integer(),
+						"dropped_total":        integer(),
+						"failed_total":         integer(),
+						"last_error":           str(),
+					},
+				},
+				"sse": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"active_connections": integer()},
+				},
+				"soft_delete": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"deleted_grants":       integer(),
+						"deleted_institutions": integer(),
+						"retention_seconds":    integer(),
+					},
+				},
+				"gaps": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"total":         integer(),
+						"open":          integer(),
+						"recovered":     integer(),
+						"partial":       integer(),
+						"unrecoverable": integer(),
+					},
+				},
 			},
 		},
 	}

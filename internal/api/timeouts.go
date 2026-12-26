@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -19,8 +18,8 @@ const (
 )
 
 func (s *Server) Routes() http.Handler {
-	var handler http.Handler = maxRequestBodyMiddleware(s.routesMux())
-	handler = s.requestTimeoutMiddleware(handler)
+	handler := maxRequestBodyMiddleware(s.routesMux())
+	handler = s.timeoutMiddleware(handler)
 	handler = s.rateLimit(handler)
 	return metrics.MetricsMiddleware(handler)
 }
@@ -33,22 +32,6 @@ func (s *Server) rateLimit(next http.Handler) http.Handler {
 		return next
 	}
 	return newRateLimitMiddleware(s.rateLimitPerMinute, s.rateLimitBurst, next)
-}
-
-func (s *Server) requestTimeoutMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/activity/stream" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		timeout := s.requestTimeout
-		if timeout <= 0 {
-			timeout = defaultRequestTimeout
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), timeout)
-		defer cancel()
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
 }
 
 func maxRequestBodyMiddleware(next http.Handler) http.Handler {
