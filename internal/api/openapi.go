@@ -1052,3 +1052,10 @@ func nullable(t, format string) map[string]any {
 func (s *Server) openapi(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, openAPISpec())
 }
+
+// OpenAPIDocument returns the OpenAPI 3.1 document this server serves at
+// GET /openapi.json. It exists so the SDK generator can build the spec from a
+// checkout rather than fetching it from a running deployment: the spec then
+// describes the revision being tested, and CI does not depend on a service
+// being awake.
+func OpenAPIDocument() map[string]any { return openAPISpec() }

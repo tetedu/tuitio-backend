@@ -115,11 +115,12 @@ go get github.com/tetedu/tuitio-backend/sdk/go@v0.1.0
 ```
 
 Each generated package includes a usage example in its README. Configure the
-repository `NPM_TOKEN` secret before publishing a release; the source spec URL
-can be overridden with the `OPENAPI_SPEC_URL` repository variable. Publish a
-release after the corresponding API deployment so both SDKs use the current
-published specification. The Go module uses subdirectory tags in the form
-`sdk/go/vX.Y.Z`.
+repository `NPM_TOKEN` secret before publishing a release. Both SDKs are
+generated from the specification this repository produces — `go run
+./cmd/openapi` writes the same document the service serves at
+`GET /openapi.json` — so a release describes the revision it was cut from and
+an API change is verified against its generated client in the same pull
+request. The Go module uses subdirectory tags in the form `sdk/go/vX.Y.Z`.
 
 For self-hosted performance guidance, see the
 [performance tuning guide](docs/performance-tuning.md).
