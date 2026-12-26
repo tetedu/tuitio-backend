@@ -570,6 +570,8 @@ func openAPISchemas() map[string]any {
 				"reason":        str(),
 				"lag_ledgers":   integer64(),
 				"stale_seconds": nullable("integer", "int64"),
+				"version":       str(),
+				"commit":        str(),
 			},
 		},
 		"ServiceDescriptor": map[string]any{

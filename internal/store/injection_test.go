@@ -106,7 +106,7 @@ func newFuzzStore(f *testing.F) *Store {
 			f.Fatalf("seed term: %v", err)
 		}
 	}
-	if err := st.RecordActivity(ctx, 1, "evt", "tx", "registry", "seed", map[string]string{"k": "v"}, "", time.Time{}); err != nil {
+	if _, _, err := st.RecordActivity(ctx, 1, "evt", "tx", "registry", "seed", map[string]string{"k": "v"}, "", time.Time{}); err != nil {
 		f.Fatalf("seed activity: %v", err)
 	}
 	if err := st.RecordAdminAudit(ctx, AdminAudit{Actor: "seed"}); err != nil {
@@ -402,7 +402,8 @@ func FuzzWriteParams(f *testing.F) {
 		checkErr(t, "ReconcileTerm", s, st.ReconcileTerm(ctx, term), "23503")
 		verifyWritten(ctx, t, st, inst, grant, term)
 
-		checkErr(t, "RecordActivity", s, st.RecordActivity(ctx, id, s, s, s, s, map[string]string{"k": s}, s, time.Time{}))
+		_, _, recErr := st.RecordActivity(ctx, id, s, s, s, s, map[string]string{"k": s}, s, time.Time{})
+		checkErr(t, "RecordActivity", s, recErr)
 		if storable(s) {
 			var a Activity
 			if err := st.pool.QueryRow(ctx, `SELECT tx_hash, contract, event, payload, COALESCE(event_xdr, '') FROM activity WHERE ledger = $1`, id).

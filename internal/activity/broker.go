@@ -55,7 +55,20 @@ func NewBroker(bufSize int) *Broker {
 // events plus a cancel function. The caller MUST call cancel when the client
 // disconnects (for example from r.Context().Done()) so the subscription is
 // reclaimed.
+//
+// It receives every event; see SubscribeFiltered to receive only some.
 func (b *Broker) Subscribe() (<-chan Event, func()) {
+	return b.SubscribeFiltered(nil)
+}
+
+// SubscribeFiltered is Subscribe limited to the events match accepts. A nil
+// match accepts everything.
+//
+// The filter is applied here rather than in the consumer so an event the
+// subscriber does not want never takes a slot in its buffer: a narrow
+// subscription cannot then be made to miss its own events by traffic it had
+// filtered out.
+func (b *Broker) SubscribeFiltered(match func(Event) bool) (<-chan Event, func()) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()

@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -485,7 +484,9 @@ func TestAPIGoldenResponseShapes(t *testing.T) {
 		{
 			name: "health",
 			path: "/healthz",
-			want: `{"status":"ok"}`,
+			// A server built without ldflags reports the buildinfo defaults,
+			// so the shape is fixed even though a release reports real values.
+			want: `{"status":"ok","version":"dev","commit":"unknown"}`,
 		},
 		{
 			name: "institutions",
@@ -826,7 +827,7 @@ func TestGrantActivityScoped(t *testing.T) {
 	}{
 		{200, "a1", 0}, {201, "a2", 1}, {202, "a3", 0},
 	} {
-		if err := srv.store.(*store.Store).RecordActivity(ctx, ev.ledger, "evt-"+ev.tx, ev.tx, "escrow", "grant_created", map[string]any{"GrantID": ev.grantID}, "", time.Time{}); err != nil {
+		if _, _, err := srv.store.(*store.Store).RecordActivity(ctx, ev.ledger, "evt-"+ev.tx, ev.tx, "escrow", "grant_created", map[string]any{"GrantID": ev.grantID}, "", time.Time{}); err != nil {
 			t.Fatalf("record activity: %v", err)
 		}
 	}

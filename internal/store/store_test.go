@@ -383,7 +383,7 @@ func TestRecordActivityPersistsEventXDR(t *testing.T) {
 	ctx := context.Background()
 
 	closedAt := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
-	err := st.RecordActivity(ctx, 500, "evt-500", "txABC", "escrow", "term_attested", map[string]string{"k": "v"}, "AAAAAQ==", closedAt)
+	_, _, err := st.RecordActivity(ctx, 500, "evt-500", "txABC", "escrow", "term_attested", map[string]string{"k": "v"}, "AAAAAQ==", closedAt)
 	if err != nil {
 		t.Fatalf("record activity with xdr: %v", err)
 	}
@@ -402,7 +402,7 @@ func TestRecordActivityPersistsEventXDR(t *testing.T) {
 	}
 
 	// Without XDR the column is null.
-	err = st.RecordActivity(ctx, 501, "evt-501", "txDEF", "escrow", "grant_created", map[string]string{"x": "y"}, "", time.Time{})
+	_, _, err = st.RecordActivity(ctx, 501, "evt-501", "txDEF", "escrow", "grant_created", map[string]string{"x": "y"}, "", time.Time{})
 	if err != nil {
 		t.Fatalf("record activity without xdr: %v", err)
 	}

@@ -48,7 +48,7 @@ func Seed(ctx context.Context, st *store.Store, set Set) error {
 		}
 	}
 	for _, a := range set.Activity {
-		if err := st.RecordActivity(ctx, a.Ledger, "evt-"+a.TxHash, a.TxHash, a.Contract, a.Event, a.Payload, "", time.Time{}); err != nil {
+		if _, _, err := st.RecordActivity(ctx, a.Ledger, "evt-"+a.TxHash, a.TxHash, a.Contract, a.Event, a.Payload, "", time.Time{}); err != nil {
 			return fmt.Errorf("seed activity %s: %w", a.TxHash, err)
 		}
 	}

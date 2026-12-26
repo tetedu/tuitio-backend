@@ -9,7 +9,7 @@ The Go test `TestDataModelDocsMatchSchema` compares this page's schema checksum
 with the embedded DDL, so changes to the schema require an intentional update
 to this reference. Run `go test ./internal/store` after editing either.
 
-<!-- schema-sha256: 632cab1200f1ac6bd768d5bed3053cae2033c7e34176f3e7624cbe8fe6f28e08 -->
+<!-- schema-sha256: 0ce8c1c1c70d8ef10a717527054a9fa6ebf84e703b7f0775a53eb756949bcc3a -->
 
 ## Entity relationship diagram
 
@@ -120,6 +120,7 @@ column preserves the event's raw XDR representation.
 | `event_xdr` | `TEXT` | Nullable |
 | `event_id` | `TEXT` | `NOT NULL`; default `''` |
 | `ledger_closed_at` | `TIMESTAMPTZ` | Nullable |
+| `id` | `BIGSERIAL` | `NOT NULL`; unique |
 
 ### `reviews`
 
@@ -261,6 +262,8 @@ creates these explicit indexes:
 | Index | Table | Columns and order | Purpose |
 |---|---|---|---|
 | `activity_ledger_idx` | `activity` | (`ledger` DESC) | Recent activity ordering |
+| `activity_id_idx` | `activity` | (`id`) | Unique; the Server-Sent Events replay cursor |
+| `activity_replay_idx` | `activity` | (`id`, `contract`, `event`) | Replaying a filtered stream from a `Last-Event-ID` |
 | `grants_sponsor_idx` | `grants` | (`sponsor`, `grant_id` DESC) | Sponsor filter and grant ordering |
 | `grants_institution_idx` | `grants` | (`institution`, `grant_id` DESC) | Institution filter and grant ordering |
 | `grants_status_idx` | `grants` | (`status`, `grant_id` DESC) | Status filter and grant ordering |
