@@ -388,6 +388,13 @@ instance. `cmd/devstack` runs with authentication off so the quick-start `curl`
 commands work without a key. A deployed instance that keeps the default needs
 an API key or `AUTH_JWKS_URL` before clients can call `/api/*`.
 
+## Webhook signing
+
+Outgoing webhook payloads are signed with HMAC-SHA256, incoming signed
+requests can be verified with middleware, and two secrets stay active during a
+rotation overlap window. See [docs/webhooks.md](docs/webhooks.md) for the
+headers, canonical message format, rotation procedure and receiver examples.
+
 ## Deployment
 
 A Render blueprint is included ([render.yaml](render.yaml)): web service from
