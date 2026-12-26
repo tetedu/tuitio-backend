@@ -147,6 +147,19 @@ func openAPIPaths() map[string]any {
 				},
 			},
 		},
+		"/api/admin/grants/import": map[string]any{
+			"post": map[string]any{
+				"summary":     "Validate and import grants against escrow contract state (admin, audited)",
+				"operationId": "importGrants",
+				"security":    adminSecurity(),
+				"responses": map[string]any{
+					"200": responseRef("GrantImportResponse"),
+					"400": errorResponse(),
+					"500": errorResponse(),
+					"503": errorResponse(),
+				},
+			},
+		},
 		"/api/admin/reload": map[string]any{
 			"post": map[string]any{
 				"summary":     "Reload runtime configuration without restarting (admin, audited)",
@@ -346,15 +359,6 @@ func apiPathItems(prefix, opSuffix string, deprecated bool) map[string]any {
 					"200": responseRef("GrantLifecycle"),
 					"400": errorResponse(),
 					"404": errorResponse(),
-				}),
-		},
-		prefix + "/admin/grants/import": map[string]any{
-			"post": op("importGrants", "Validate and import grants against escrow contract state", nil,
-				map[string]any{
-					"200": responseRef("GrantImportResponse"),
-					"400": errorResponse(),
-					"500": errorResponse(),
-					"503": errorResponse(),
 				}),
 		},
 		prefix + "/grants/{id}/activity": map[string]any{
@@ -1064,3 +1068,10 @@ func nullable(t, format string) map[string]any {
 func (s *Server) openapi(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, openAPISpec())
 }
+
+// OpenAPIDocument returns the OpenAPI 3.1 document this server serves at
+// GET /openapi.json. It exists so the SDK generator can build the spec from a
+// checkout rather than fetching it from a running deployment: the spec then
+// describes the revision being tested, and CI does not depend on a service
+// being awake.
+func OpenAPIDocument() map[string]any { return openAPISpec() }

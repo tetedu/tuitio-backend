@@ -828,7 +828,7 @@ func (s *Store) SubmitReview(ctx context.Context, institution, sponsor string, r
 	if err != nil {
 		return review, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	var grantID int64
 	err = tx.QueryRow(ctx, `

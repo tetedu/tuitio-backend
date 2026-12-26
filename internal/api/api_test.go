@@ -409,7 +409,11 @@ func TestImportGrantsValidatesAndUpsertsPerRecord(t *testing.T) {
 		{"grant_id":3,"sponsor":"GSPONSOR","beneficiary":"GSTUDENT","institution":"GSCHOOL","token":"CTOKEN","term_amount":901,"terms_total":2,"next_term":0,"status":"active","created_at":2400},
 		{"grant_id":99,"sponsor":"GSPONSOR","beneficiary":"GSTUDENT","institution":"GSCHOOL","token":"CTOKEN","term_amount":100,"terms_total":1,"next_term":0,"status":"active","created_at":2500}
 	]`
+	// Grant import is an audited admin action, so the request carries admin
+	// credentials; without them the route correctly answers 503/401.
+	srv = srv.WithAdminTokens(map[string]string{"alice": aliceToken})
 	req := httptest.NewRequest(http.MethodPost, "/api/admin/grants/import", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
 	rec := httptest.NewRecorder()
 	srv.Routes().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
