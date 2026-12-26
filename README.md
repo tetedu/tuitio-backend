@@ -294,12 +294,18 @@ TUITIO_SOAK=1 TUITIO_SOAK_WARMUP=10s TUITIO_SOAK_DURATION=2m \
 ```
 
 Pull requests also run the event decode, cursor encoding and filtered grants
-query benchmarks ten times. `benchstat` compares their latency against
-[`benchmarks/baseline.txt`](benchmarks/baseline.txt); CI fails when a benchmark
-is more than 10% slower with statistical significance (`p < 0.05`). Refresh
-the baseline intentionally by running the same benchmark command as the
-`Run benchmarks` step in [CI](.github/workflows/ci.yml) and reviewing the
-result before replacing the baseline file.
+query benchmarks ten times, on the pull request's own revision and on its merge
+base, back to back on the same runner. `benchstat` compares the two and CI
+fails when a benchmark is more than 10% slower with statistical significance
+(`p < 0.05`); the full comparison is written to the job summary.
+
+Measuring both sides in the one job is what makes the number meaningful.
+Hosted runners rotate across CPU models and the spread between them is wider
+than the 10% threshold, so a comparison against a recorded baseline file
+reports the runner rather than the change — and because the offset is
+systematic rather than noisy, ten iterations report it with high confidence.
+Run [`.github/scripts/run-benchmarks.sh`](.github/scripts/run-benchmarks.sh)
+to reproduce either side locally.
 
 ## Reconciliation
 

@@ -63,9 +63,16 @@ func newFuzzStore(f *testing.F) *Store {
 	_ = l.Close()
 
 	dir := f.TempDir()
+	// Pin the encoding. initdb otherwise takes it from the host locale, and
+	// under the C locale that is SQL_ASCII, which stores any byte sequence
+	// without interpreting it. storable below treats a string that is not
+	// valid UTF-8 as one the database must refuse, which is true of the UTF8
+	// databases this service actually runs against and false of SQL_ASCII, so
+	// leaving the choice to the host decides whether this fuzz tests anything.
 	pg := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().Version(embeddedpostgres.V17).
 		RuntimePath(dir).DataPath(dir + "/data").
 		Username("tuitio").Password("tuitio").Database("tuitio").
+		Encoding("UTF8").
 		Port(port).Logger(io.Discard))
 	if err := pg.Start(); err != nil {
 		f.Fatalf("start embedded postgres: %v", err)
@@ -367,14 +374,32 @@ func FuzzWriteParams(f *testing.F) {
 				Decoded: UpsertTerm{GrantID: id, Status: "attested", AttestedAt: 1, ReleaseAfter: 1}}}, 1),
 			"23503")
 		verifyWritten(ctx, t, st, inst, grant, term)
-		checkErr(t, "Apply SetGrantStatus", s, st.Apply(ctx, []Applied{{Decoded: SetGrantStatus{GrantID: id, Status: "completed"}}}, 1))
+		// SetGrantStatus binds only a grant id and a status, and status is
+		// constrained to a fixed enum by a CHECK constraint, so the adversarial
+		// string never reaches this statement: it carries no text column of its
+		// own, and Apply passes the event envelope to the database only when a
+		// subscription matches, of which this fixture has none. The write
+		// therefore always succeeds — against the row the loop stored for a
+		// storable string, and against no row at all for one Postgres refused.
+		// checkErr would demand SQLSTATE 22021 here and can never get it; what
+		// is worth asserting is that the statement stays clean and that
+		// verifyWritten still finds exactly what the loop left behind.
+		if err := st.Apply(ctx, []Applied{{Decoded: SetGrantStatus{GrantID: id, Status: "completed"}}}, 1); err != nil {
+			t.Fatalf("Apply SetGrantStatus(%q): %v", s, err)
+		}
 		verifyWritten(ctx, t, st, inst, grant, term)
 
 		// Reconciliation writes the same columns through different statements.
 		cleanup()
 		checkErr(t, "ReconcileInstitution", s, st.ReconcileInstitution(ctx, inst))
 		checkErr(t, "ReconcileGrant", s, st.ReconcileGrant(ctx, grant))
-		checkErr(t, "ReconcileTerm", s, st.ReconcileTerm(ctx, term))
+		// ReconcileTerm, like UpsertTerm above, binds no adversarial column of
+		// its own; terms only reaches the string through its foreign key to
+		// grants. For a string Postgres refuses, the ReconcileGrant above was
+		// correctly rejected, so the parent row is absent and the referential
+		// failure (23503) is reported instead. Both prove the write did not
+		// land, and verifyWritten asserts the absence independently.
+		checkErr(t, "ReconcileTerm", s, st.ReconcileTerm(ctx, term), "23503")
 		verifyWritten(ctx, t, st, inst, grant, term)
 
 		checkErr(t, "RecordActivity", s, st.RecordActivity(ctx, id, s, s, s, s, map[string]string{"k": s}, s, time.Time{}))
