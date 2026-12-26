@@ -9,7 +9,7 @@ The Go test `TestDataModelDocsMatchSchema` compares this page's schema checksum
 with the embedded DDL, so changes to the schema require an intentional update
 to this reference. Run `go test ./internal/store` after editing either.
 
-<!-- schema-sha256: 6c312a03eaeaaf95293c28f9ad29601de9ff12731ea822d51f72acda818e365f -->
+<!-- schema-sha256: 632cab1200f1ac6bd768d5bed3053cae2033c7e34176f3e7624cbe8fe6f28e08 -->
 
 ## Entity relationship diagram
 
@@ -118,6 +118,140 @@ column preserves the event's raw XDR representation.
 | `payload` | `JSONB` | `NOT NULL` |
 | `seen_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
 | `event_xdr` | `TEXT` | Nullable |
+| `event_id` | `TEXT` | `NOT NULL`; default `''` |
+| `ledger_closed_at` | `TIMESTAMPTZ` | Nullable |
+
+### `reviews`
+
+Sponsor reviews of an institution, one per sponsor and institution. Each review
+is tied to a grant the sponsor actually funded.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `sponsor` | `TEXT` | `NOT NULL` |
+| `institution` | `TEXT` | `NOT NULL`; references `institutions(address)` `ON DELETE CASCADE` |
+| `grant_id` | `BIGINT` | `NOT NULL`; references `grants(grant_id)` `ON DELETE CASCADE` |
+| `rating` | `SMALLINT` | `NOT NULL`; `CHECK (rating BETWEEN 1 AND 5)` |
+| `review_text` | `TEXT` | `NOT NULL` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+`UNIQUE (sponsor, institution)`. The aggregate columns `institutions.average_rating`
+and `institutions.rating_count` are derived from this table.
+
+### `api_keys`
+
+Hashed API credentials accepted by the auth middleware. Only the hash is stored,
+so a leaked row cannot be replayed as a credential.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `key_hash` | `TEXT` | Primary key |
+| `name` | `TEXT` | `NOT NULL` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+| `revoked_at` | `TIMESTAMPTZ` | Nullable; non-null means revoked |
+
+### `subscriptions`
+
+Per-address subscriptions to a grant or institution, delivered over webhook or
+Server-Sent Events.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `address` | `TEXT` | `NOT NULL` |
+| `target_type` | `TEXT` | `NOT NULL`; `CHECK (target_type IN ('grant', 'institution'))` |
+| `target_id` | `TEXT` | `NOT NULL` |
+| `channel` | `TEXT` | `NOT NULL`; `CHECK (channel IN ('webhook', 'sse'))` |
+| `webhook_url` | `TEXT` | `NOT NULL`; default `''` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+`UNIQUE (address, target_type, target_id, channel, webhook_url)`.
+
+### `notifications`
+
+Outbound notification queue for `subscriptions`, retried until delivered.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `subscription_id` | `BIGINT` | `NOT NULL`; references `subscriptions(id)` `ON DELETE CASCADE` |
+| `event_key` | `TEXT` | `NOT NULL` |
+| `ledger` | `BIGINT` | `NOT NULL` |
+| `tx_hash` | `TEXT` | `NOT NULL` |
+| `contract` | `TEXT` | `NOT NULL` |
+| `event` | `TEXT` | `NOT NULL` |
+| `payload` | `JSONB` | `NOT NULL` |
+| `channel` | `TEXT` | `NOT NULL` |
+| `webhook_url` | `TEXT` | `NOT NULL`; default `''` |
+| `status` | `TEXT` | `NOT NULL`; default `'pending'` |
+| `attempts` | `INT` | `NOT NULL`; default `0` |
+| `last_error` | `TEXT` | `NOT NULL`; default `''` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+| `delivered_at` | `TIMESTAMPTZ` | Nullable |
+
+`UNIQUE (subscription_id, event_key)` makes delivery idempotent per event.
+
+### `notification_preferences`
+
+Per-sponsor opt-outs by notification kind. All kinds default to enabled.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `sponsor_address` | `TEXT` | Primary key |
+| `attestation` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `dispute` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `release` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `expiry` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `updated_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+### `webhook_subscriptions`
+
+Registered webhook endpoints. `secret` signs each delivery so a receiver can
+verify the request came from this service.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `url` | `TEXT` | `NOT NULL` |
+| `secret` | `TEXT` | `NOT NULL` |
+| `events` | `TEXT[]` | `NOT NULL` |
+| `active` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+### `webhook_deliveries`
+
+Delivery attempts per webhook subscription, with the backoff schedule.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `subscription_id` | `BIGINT` | `NOT NULL`; references `webhook_subscriptions(id)` `ON DELETE CASCADE` |
+| `event_key` | `TEXT` | `NOT NULL` |
+| `event` | `TEXT` | `NOT NULL` |
+| `grant_id` | `BIGINT` | `NOT NULL`; default `0` |
+| `payload` | `JSONB` | `NOT NULL` |
+| `status` | `TEXT` | `NOT NULL`; default `'pending'` |
+| `attempts` | `INT` | `NOT NULL`; default `0` |
+| `last_status_code` | `INT` | Nullable |
+| `last_error` | `TEXT` | Nullable |
+| `next_attempt_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+### `dead_letters`
+
+Events the indexer could not decode. A contract or schema change that breaks
+decoding stays visible and inspectable here instead of being logged and skipped.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `ledger` | `BIGINT` | `NOT NULL` |
+| `tx_hash` | `TEXT` | `NOT NULL` |
+| `contract` | `TEXT` | `NOT NULL` |
+| `raw_event` | `JSONB` | `NOT NULL` |
+| `error` | `TEXT` | `NOT NULL` |
+| `seen_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
 
 ## Indexes
 

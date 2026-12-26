@@ -68,8 +68,17 @@ jobs:
     name: Benchmark regression
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # A regression is only measurable against a baseline taken on the same
+    # machine. Hosted runners rotate across CPU models, and the spread between
+    # them is wider than this gate's 10% threshold, so comparing a run against a
+    # recorded file reports whichever CPU the job happened to land on. With
+    # -count=10 that offset is systematic rather than noisy, which is why it
+    # arrives as p=0.000 and reads like a real regression. Both sides are
+    # therefore measured here, back to back, on the one runner.
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
@@ -81,12 +90,38 @@ jobs:
           key: ${{ runner.os }}-embedded-postgres-17.5.0
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@latest
-      - name: Run benchmarks
-        run: go test ./internal/indexer ./internal/store -run '^$' -bench '^(BenchmarkDecodeGrantCreated|BenchmarkEncodeGrantCursor|BenchmarkEncodeInstitutionCursor|BenchmarkGrantsPageFilteredBySponsor)$' -benchmem -cpu=2 -count=10 > candidate-benchmarks.txt
-      - name: Compare against baseline
+      - name: Resolve the revision to compare against
+        id: base
         run: |
-          "$(go env GOPATH)/bin/benchstat" -ignore cpu -format csv benchmarks/baseline.txt candidate-benchmarks.txt > benchstat.csv
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE=$(git merge-base HEAD "${{ github.event.pull_request.base.sha }}")
+          else
+            BASE=$(git rev-parse "HEAD^") || BASE=""
+          fi
+          echo "sha=$BASE" >> "$GITHUB_OUTPUT"
+          echo "Comparing against ${BASE:-<nothing>}"
+      - name: Benchmark this revision
+        run: .github/scripts/run-benchmarks.sh "$RUNNER_TEMP/candidate.txt"
+      - name: Benchmark the base revision on the same runner
+        if: steps.base.outputs.sha != ''
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "${{ steps.base.outputs.sha }}"
+          cd "$RUNNER_TEMP/base"
+          "$GITHUB_WORKSPACE/.github/scripts/run-benchmarks.sh" "$RUNNER_TEMP/base.txt"
+      - name: Compare and record
+        if: steps.base.outputs.sha != ''
+        run: |
+          BENCHSTAT="$(go env GOPATH)/bin/benchstat"
+          "$BENCHSTAT" -format csv "$RUNNER_TEMP/base.txt" "$RUNNER_TEMP/candidate.txt" > benchstat.csv
+          {
+            echo '### Benchmark comparison'
+            echo
+            echo '```'
+            "$BENCHSTAT" "$RUNNER_TEMP/base.txt" "$RUNNER_TEMP/candidate.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Fail on significant latency regressions above 10%
+        if: steps.base.outputs.sha != ''
         run: python3 .github/scripts/check-benchmarks.py benchstat.csv
 
   docker:
