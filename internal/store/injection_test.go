@@ -147,7 +147,7 @@ func sameGrants(got, want []Grant) bool {
 // checkErr asserts the only two outcomes a bound parameter may have. A storable
 // string succeeds; any other is refused as bad *data* (SQLSTATE 22021). Anything
 // else, a syntax error above all, means the value was parsed as SQL.
-func checkErr(t *testing.T, op, s string, err error) {
+func checkErr(t *testing.T, op, s string, err error, alsoAccept ...string) {
 	t.Helper()
 	if storable(s) {
 		if err != nil {
@@ -156,9 +156,21 @@ func checkErr(t *testing.T, op, s string, err error) {
 		return
 	}
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "22021" {
-		t.Fatalf("%s(%q): error %v, want SQLSTATE 22021", op, s, err)
+	if errors.As(err, &pgErr) {
+		if pgErr.Code == "22021" {
+			return
+		}
+		for _, code := range alsoAccept {
+			if pgErr.Code == code {
+				return
+			}
+		}
 	}
+	want := "22021"
+	for _, code := range alsoAccept {
+		want += " or " + code
+	}
+	t.Fatalf("%s(%q): error %v, want SQLSTATE %s", op, s, err, want)
 }
 
 // FuzzReadParams feeds one adversarial string into every string parameter of
@@ -339,11 +351,21 @@ func FuzzWriteParams(f *testing.F) {
 			SetInstitutionStatus{Address: s, Status: "verified"},
 			SetPayout{Address: s, Payout: s},
 			UpsertGrant{GrantID: id, Sponsor: s, Beneficiary: s, Institution: s, Token: s, TermAmount: 1, TermsTotal: 1, CreatedAt: 1},
-			UpsertTerm{GrantID: id, Status: "attested", AttestedAt: 1, ReleaseAfter: 1},
 			AdvanceTerm{GrantID: id, NextTerm: 1, StatusIfDone: "completed"},
 		} {
 			checkErr(t, fmt.Sprintf("Apply %T", w), s, st.Apply(ctx, []Applied{{Event: s, TxHash: s, Contract: s, Decoded: w}}, 1))
 		}
+		// UpsertTerm has no adversarial column of its own: the string only
+		// reaches it through the event envelope. terms carries a foreign key to
+		// grants, and for an unstorable string the parent UpsertGrant above was
+		// correctly rejected, so the row is missing and Postgres reports the
+		// referential failure (23503) before it ever decodes the envelope's
+		// bytes. Either rejection proves the write did not land, and
+		// verifyWritten below independently asserts that no row exists.
+		checkErr(t, "Apply store.UpsertTerm", s,
+			st.Apply(ctx, []Applied{{Event: s, TxHash: s, Contract: s,
+				Decoded: UpsertTerm{GrantID: id, Status: "attested", AttestedAt: 1, ReleaseAfter: 1}}}, 1),
+			"23503")
 		verifyWritten(ctx, t, st, inst, grant, term)
 		checkErr(t, "Apply SetGrantStatus", s, st.Apply(ctx, []Applied{{Decoded: SetGrantStatus{GrantID: id, Status: "completed"}}}, 1))
 		verifyWritten(ctx, t, st, inst, grant, term)

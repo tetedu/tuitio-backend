@@ -292,7 +292,6 @@ func (s *Server) apiRoutes() []route {
 		{"GET", "/grants/{id}/terms/{index}", s.term},
 		{"GET", "/grants/{id}/lifecycle", s.grantLifecycle},
 		{"GET", "/grants/{id}/activity", s.grantActivity},
-		{"POST", "/admin/grants/import", s.importGrants},
 		{"GET", "/search", s.search},
 		{"GET", "/activity", s.activity},
 		{"GET", "/activity/stream", s.activityStream},
@@ -367,6 +366,12 @@ func (s *Server) routesMux() *http.ServeMux {
 	for _, r := range s.adminRoutes() {
 		mux.HandleFunc(r.method+" "+r.pattern, s.admin(r))
 	}
+	// Seal the admin namespace. Without this, an /api/admin/* path that no
+	// admin route matches (a mutating method on the read-only audit trail, a
+	// typo, a future route added in the wrong place) falls through to the
+	// version mux and is served by the legacy /api/* alias, which carries
+	// neither the admin identity check nor the audit record.
+	mux.Handle("/api/admin/", http.NotFoundHandler())
 	mux.Handle("/api/", s.newVersionMux())
 	return mux
 }
@@ -410,7 +415,6 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/v1/stats",
 			"GET /api/v1/stats/timeseries?days=",
 			"GET /api/v1/indexer",
-			"POST /api/v1/admin/grants/import",
 			"GET /api/v1/webhooks",
 			"POST /api/v1/webhooks",
 			"DELETE /api/v1/webhooks/{id}",
@@ -423,6 +427,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"POST /api/admin/reconcile",
 			"GET /api/admin/audit?limit=&cursor=",
 			"POST /api/admin/reload",
+			"POST /api/admin/grants/import",
 			"GET /metrics",
 			"GET /openapi.json",
 		},

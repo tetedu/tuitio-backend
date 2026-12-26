@@ -147,6 +147,19 @@ func openAPIPaths() map[string]any {
 				},
 			},
 		},
+		"/api/admin/grants/import": map[string]any{
+			"post": map[string]any{
+				"summary":     "Validate and import grants against escrow contract state (admin, audited)",
+				"operationId": "importGrants",
+				"security":    adminSecurity(),
+				"responses": map[string]any{
+					"200": responseRef("GrantImportResponse"),
+					"400": errorResponse(),
+					"500": errorResponse(),
+					"503": errorResponse(),
+				},
+			},
+		},
 		"/api/admin/reload": map[string]any{
 			"post": map[string]any{
 				"summary":     "Reload runtime configuration without restarting (admin, audited)",
@@ -346,15 +359,6 @@ func apiPathItems(prefix, opSuffix string, deprecated bool) map[string]any {
 					"200": responseRef("GrantLifecycle"),
 					"400": errorResponse(),
 					"404": errorResponse(),
-				}),
-		},
-		prefix + "/admin/grants/import": map[string]any{
-			"post": op("importGrants", "Validate and import grants against escrow contract state", nil,
-				map[string]any{
-					"200": responseRef("GrantImportResponse"),
-					"400": errorResponse(),
-					"500": errorResponse(),
-					"503": errorResponse(),
 				}),
 		},
 		prefix + "/grants/{id}/activity": map[string]any{
