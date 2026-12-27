@@ -40,6 +40,20 @@ func newPropertyStore(t *testing.T) *store.Store {
 // scale the issue asks for across the three properties.
 const propertyRuns = 500
 
+// ensureInstitution writes the institution a generated grant points at. Grants
+// carry a foreign key to institutions, so a random grant cannot be reconciled
+// until its institution row exists.
+func ensureInstitution(ctx context.Context, t *testing.T, st *store.Store, g store.Grant, r *rand.Rand) bool {
+	t.Helper()
+	inst := testfixtures.RandomInstitution(r)
+	inst.Address = g.Institution
+	if err := st.ReconcileInstitution(ctx, inst); err != nil {
+		t.Logf("reconcile institution %s: %v", inst.Address, err)
+		return false
+	}
+	return true
+}
+
 // TestPropertyGrantRoundTrip: whatever ReconcileGrant writes, Grant returns.
 func TestPropertyGrantRoundTrip(t *testing.T) {
 	st := newPropertyStore(t)
@@ -49,9 +63,7 @@ func TestPropertyGrantRoundTrip(t *testing.T) {
 		r := rand.New(rand.NewSource(seed))
 		inst := testfixtures.RandomInstitution(r)
 		want := testfixtures.RandomGrant(r)
-		want.Institution = inst.Address
-		if err := st.ReconcileInstitution(ctx, inst); err != nil {
-			t.Logf("reconcile institution %s: %v", inst.Address, err)
+		if !ensureInstitution(ctx, t, st, want, r) {
 			return false
 		}
 		if err := st.ReconcileGrant(ctx, want); err != nil {
@@ -119,8 +131,7 @@ func TestPropertyTermRoundTrip(t *testing.T) {
 		grant := testfixtures.RandomGrant(r)
 		grant.Institution = inst.Address
 		term := testfixtures.RandomTerm(r, grant.GrantID, grant.TermsTotal)
-		if err := st.ReconcileInstitution(ctx, inst); err != nil {
-			t.Logf("reconcile institution: %v", err)
+		if !ensureInstitution(ctx, t, st, grant, r) {
 			return false
 		}
 		if err := st.ReconcileGrant(ctx, grant); err != nil {

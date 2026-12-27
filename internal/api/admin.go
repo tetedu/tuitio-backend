@@ -60,15 +60,7 @@ func (s *Server) adminRoutes() []route {
 		{"POST", "/api/admin/reconcile", s.adminReconcile},
 		{"GET", "/api/admin/audit", s.adminAudit},
 		{"POST", "/api/admin/reload", s.reloadConfig},
-		{"GET", "/api/admin/dashboard", s.healthDashboard},
-		{"GET", "/api/admin/gaps", s.gaps},
-		{"GET", "/api/admin/grants/deleted", s.deletedGrants},
-		{"DELETE", "/api/admin/grants/{id}", s.deleteGrant},
-		{"POST", "/api/admin/grants/{id}/restore", s.restoreGrant},
-		{"GET", "/api/admin/institutions/deleted", s.deletedInstitutions},
-		{"DELETE", "/api/admin/institutions/{address}", s.deleteInstitution},
-		{"POST", "/api/admin/institutions/{address}/restore", s.restoreInstitution},
-		{"POST", "/api/admin/purge", s.purge},
+		{"POST", "/api/admin/grants/import", s.importGrants},
 	}
 }
 

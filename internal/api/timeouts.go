@@ -19,7 +19,7 @@ const (
 
 func (s *Server) Routes() http.Handler {
 	handler := maxRequestBodyMiddleware(s.routesMux())
-	handler = s.timeoutMiddleware(handler)
+	handler = s.requestTimeoutMiddleware(handler)
 	handler = s.rateLimit(handler)
 	return metrics.MetricsMiddleware(handler)
 }

@@ -44,7 +44,7 @@ func TestCORSPreflightAllowedOrigin(t *testing.T) {
 		t.Errorf("allow-origin = %q", got)
 	}
 	if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, PUT, DELETE, OPTIONS" {
-		t.Errorf("allow-methods = %q, want POST to be allowed", got)
+		t.Errorf("allow-methods = %q, want every method the API serves", got)
 	}
 	if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "Content-Type, X-Request-Id" {
 		t.Errorf("allow-headers = %q, want Content-Type and X-Request-Id", got)

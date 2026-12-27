@@ -147,6 +147,19 @@ func openAPIPaths() map[string]any {
 				},
 			},
 		},
+		"/api/admin/grants/import": map[string]any{
+			"post": map[string]any{
+				"summary":     "Validate and import grants against escrow contract state (admin, audited)",
+				"operationId": "importGrants",
+				"security":    adminSecurity(),
+				"responses": map[string]any{
+					"200": responseRef("GrantImportResponse"),
+					"400": errorResponse(),
+					"500": errorResponse(),
+					"503": errorResponse(),
+				},
+			},
+		},
 		"/api/admin/reload": map[string]any{
 			"post": map[string]any{
 				"summary":     "Reload runtime configuration without restarting (admin, audited)",
@@ -351,15 +364,6 @@ func apiPathItems(prefix, opSuffix string, deprecated bool) map[string]any {
 					"404": errorResponse(),
 				}),
 		},
-		prefix + "/admin/grants/import": map[string]any{
-			"post": op("importGrants", "Validate and import grants against escrow contract state", nil,
-				map[string]any{
-					"200": responseRef("GrantImportResponse"),
-					"400": errorResponse(),
-					"500": errorResponse(),
-					"503": errorResponse(),
-				}),
-		},
 		prefix + "/grants/{id}/activity": map[string]any{
 			"get": op("listGrantActivity", "Audit events scoped to one grant",
 				[]map[string]any{
@@ -389,9 +393,17 @@ func apiPathItems(prefix, opSuffix string, deprecated bool) map[string]any {
 				map[string]any{"200": responseRef("ActivityPage"), "400": errorResponse()}),
 		},
 		prefix + "/activity/stream": map[string]any{
-			"get": op("streamActivity", "Server-Sent Events stream of live indexed activity", nil,
+			"get": op("streamActivity", "Server-Sent Events stream of live indexed activity",
+				[]map[string]any{
+					queryParam("contract", "Only stream events from this contract id"),
+					queryParam("event", "Only stream events with this name"),
+					headerParam("Last-Event-ID",
+						"Id of the last event the client received. The stream replays what "+
+							"it missed from that id before going live."),
+				},
 				map[string]any{
 					"200": streamOK,
+					"400": errorResponse(),
 					"503": errorResponse(),
 				}),
 		},
@@ -651,8 +663,12 @@ func openAPISchemas() map[string]any {
 			},
 		},
 		"Status": map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"status": str()},
+			"type": "object",
+			"properties": map[string]any{
+				"status":  str(),
+				"version": str(),
+				"commit":  str(),
+			},
 		},
 		"Readiness": map[string]any{
 			"type": "object",
@@ -661,6 +677,8 @@ func openAPISchemas() map[string]any {
 				"reason":        str(),
 				"lag_ledgers":   integer64(),
 				"stale_seconds": nullable("integer", "int64"),
+				"version":       str(),
+				"commit":        str(),
 			},
 		},
 		"ServiceDescriptor": map[string]any{
@@ -672,6 +690,8 @@ func openAPISchemas() map[string]any {
 				"endpoints":   map[string]any{"type": "array", "items": str()},
 				"app":         str(),
 				"repository":  str(),
+				"version":     str(),
+				"commit":      str(),
 			},
 		},
 		"Institution": map[string]any{
@@ -1252,6 +1272,16 @@ func pageOf(ref string) map[string]any {
 	}
 }
 
+func headerParam(name, desc string) map[string]any {
+	return map[string]any{
+		"name":        name,
+		"in":          "header",
+		"required":    false,
+		"description": desc,
+		"schema":      map[string]any{"type": "string"},
+	}
+}
+
 func arrayOf(ref string) map[string]any {
 	return map[string]any{
 		"type":  "array",
@@ -1272,3 +1302,10 @@ func nullable(t, format string) map[string]any {
 func (s *Server) openapi(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, openAPISpec())
 }
+
+// OpenAPIDocument returns the OpenAPI 3.1 document this server serves at
+// GET /openapi.json. It exists so the SDK generator can build the spec from a
+// checkout rather than fetching it from a running deployment: the spec then
+// describes the revision being tested, and CI does not depend on a service
+// being awake.
+func OpenAPIDocument() map[string]any { return openAPISpec() }
