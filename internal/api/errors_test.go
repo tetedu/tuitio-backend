@@ -163,11 +163,27 @@ func TestErrorPathsDatabaseFailure(t *testing.T) {
 	mux := srv.Routes()
 	srv.store.Close()
 
-	// Liveness reports the database failure as 503, not 500.
-	t.Run("healthz", func(t *testing.T) {
+	// /healthz is a pure liveness probe and deliberately checks no dependency:
+	// a restart cannot fix an unreachable database, so it stays 200 and the
+	// condition is reported by the /readyz readiness probe instead.
+	t.Run("healthz stays live", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-		assertProblem(t, rec, http.StatusServiceUnavailable, "database unavailable")
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET /healthz = %d, want 200 while the process can serve HTTP", rec.Code)
+		}
+	})
+
+	// Readiness is where an unreachable database has to show up.
+	t.Run("readyz reports the database failure", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET /readyz = %d, want 503", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "database unavailable") {
+			t.Errorf("GET /readyz body = %s, want it to name the database", rec.Body.String())
+		}
 	})
 
 	cases := []struct {

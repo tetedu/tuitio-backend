@@ -39,7 +39,7 @@ func TestGrantLifecycleHandler(t *testing.T) {
 	}
 	for _, event := range events {
 		closedAt := start.Add(event.offset)
-		if err := srv.store.(*store.Store).RecordActivity(ctx, event.ledger, event.id, event.tx, "escrow", event.name, event.payload, "", closedAt); err != nil {
+		if _, _, err := srv.store.(*store.Store).RecordActivity(ctx, event.ledger, event.id, event.tx, "escrow", event.name, event.payload, "", closedAt); err != nil {
 			t.Fatalf("record %s: %v", event.name, err)
 		}
 	}

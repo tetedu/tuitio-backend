@@ -71,10 +71,17 @@ func TestAuditTrailHasNoMutatingRoute(t *testing.T) {
 			t.Errorf("%s %s bypasses adminRoutes", rt.method, rt.pattern)
 		}
 	}
+	// The admin namespace is sealed by a catch-all NotFound handler, so a
+	// mutating method on the read-only trail is rejected outright rather than
+	// falling through to the unaudited legacy /api/* alias. Assert the
+	// behaviour rather than the mux pattern: the catch-all is itself a
+	// registered pattern, and what matters is that nothing acts on the trail.
 	for _, method := range []string{http.MethodDelete, http.MethodPut, http.MethodPatch, http.MethodPost} {
 		for _, path := range []string{"/api/admin/audit", "/api/admin/audit/1"} {
-			if _, pattern := srv.routesMux().Handler(httptest.NewRequest(method, path, nil)); pattern != "" {
-				t.Errorf("%s %s is served by %q", method, path, pattern)
+			rec := httptest.NewRecorder()
+			srv.Routes().ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+			if rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+				t.Errorf("%s %s = %d, want 404 or 405", method, path, rec.Code)
 			}
 		}
 	}

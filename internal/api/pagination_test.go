@@ -15,6 +15,8 @@ import (
 
 // newTestStoreForAPI boots an isolated Postgres so the pagination handlers can
 // be exercised against a real database, mirroring the store package's own tests.
+// Port 9883 is reserved for this package so it cannot collide with the store
+// package's 9876/9877 servers running in parallel under `go test ./...`.
 func newTestStoreForAPI(t *testing.T) *store.Store {
 	t.Helper()
 	dir := t.TempDir()

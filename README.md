@@ -115,11 +115,12 @@ go get github.com/tetedu/tuitio-backend/sdk/go@v0.1.0
 ```
 
 Each generated package includes a usage example in its README. Configure the
-repository `NPM_TOKEN` secret before publishing a release; the source spec URL
-can be overridden with the `OPENAPI_SPEC_URL` repository variable. Publish a
-release after the corresponding API deployment so both SDKs use the current
-published specification. The Go module uses subdirectory tags in the form
-`sdk/go/vX.Y.Z`.
+repository `NPM_TOKEN` secret before publishing a release. Both SDKs are
+generated from the specification this repository produces — `go run
+./cmd/openapi` writes the same document the service serves at
+`GET /openapi.json` — so a release describes the revision it was cut from and
+an API change is verified against its generated client in the same pull
+request. The Go module uses subdirectory tags in the form `sdk/go/vX.Y.Z`.
 
 For self-hosted performance guidance, see the
 [performance tuning guide](docs/performance-tuning.md).
@@ -294,12 +295,18 @@ TUITIO_SOAK=1 TUITIO_SOAK_WARMUP=10s TUITIO_SOAK_DURATION=2m \
 ```
 
 Pull requests also run the event decode, cursor encoding and filtered grants
-query benchmarks ten times. `benchstat` compares their latency against
-[`benchmarks/baseline.txt`](benchmarks/baseline.txt); CI fails when a benchmark
-is more than 10% slower with statistical significance (`p < 0.05`). Refresh
-the baseline intentionally by running the same benchmark command as the
-`Run benchmarks` step in [CI](.github/workflows/ci.yml) and reviewing the
-result before replacing the baseline file.
+query benchmarks ten times, on the pull request's own revision and on its merge
+base, back to back on the same runner. `benchstat` compares the two and CI
+fails when a benchmark is more than 10% slower with statistical significance
+(`p < 0.05`); the full comparison is written to the job summary.
+
+Measuring both sides in the one job is what makes the number meaningful.
+Hosted runners rotate across CPU models and the spread between them is wider
+than the 10% threshold, so a comparison against a recorded baseline file
+reports the runner rather than the change — and because the offset is
+systematic rather than noisy, ten iterations report it with high confidence.
+Run [`.github/scripts/run-benchmarks.sh`](.github/scripts/run-benchmarks.sh)
+to reproduce either side locally.
 
 ## Reconciliation
 

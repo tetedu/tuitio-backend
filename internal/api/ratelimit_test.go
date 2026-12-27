@@ -132,7 +132,12 @@ func TestRateLimitExemptPaths(t *testing.T) {
 }
 
 func TestRateLimitThroughRoutesWithCORS(t *testing.T) {
-	srv := New(nil).WithRateLimit(6000, 2)
+	// 60/minute is one token a second: slow enough that the bucket cannot
+	// refill while the three requests below run. A high rate here made the
+	// test a race against its own handler -- 6000/minute refills a token every
+	// 10ms, and serving /openapi.json takes longer than that on a loaded
+	// machine, so request 3 was sometimes allowed.
+	srv := New(nil).WithRateLimit(60, 2)
 	h := srv.RoutesWithCORS([]string{"https://app.example"}, 5)
 
 	do := func() *httptest.ResponseRecorder {

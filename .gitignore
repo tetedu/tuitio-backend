@@ -12,3 +12,11 @@
 *.tfstate
 *.tfstate.*
 *.tfplan
+
+# Stray build output: `go build ./cmd/<name>` drops the binary in the
+# directory it is run from, which is normally the repository root.
+*.exe
+/openapi
+/api
+/reconcile
+/canary-proxy

@@ -37,14 +37,16 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Fetch published OpenAPI spec
-        env:
-          OPENAPI_SPEC_URL: ${{ vars.OPENAPI_SPEC_URL || 'https://tuitio-backend-tbke.onrender.com/openapi.json' }}
+      # Build the spec from this checkout rather than fetching it from a
+      # deployed instance. This job gates pull requests that touch
+      # internal/api, and a spec downloaded from a running service describes
+      # whatever is deployed, never the change under review — so an API change
+      # and its generated SDK could not be verified against each other. It also
+      # made every run depend on that instance being awake; it was not, and the
+      # step failed with curl exit 22 on pull requests that had not touched it.
+      - name: Generate OpenAPI spec from this revision
         run: |
-          curl --fail --silent --show-error \
-            --connect-timeout 15 --max-time 180 \
-            --retry 5 --retry-delay 10 --retry-all-errors \
-            "$OPENAPI_SPEC_URL" -o "$RUNNER_TEMP/openapi.json"
+          go run ./cmd/openapi > "$RUNNER_TEMP/openapi.json"
           python3 - "$RUNNER_TEMP/openapi.json" <<'PY'
           import json
           import sys

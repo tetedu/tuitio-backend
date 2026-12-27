@@ -11,8 +11,10 @@ import (
 // these, so every generated instance is a record the contract could produce.
 var (
 	institutionStatuses = []string{"pending", "verified", "suspended"}
-	grantStatuses       = []string{"active", "completed", "refunded"}
-	termStatuses        = []string{"pending", "attested", "released", "disputed", "refunded"}
+	// Grant statuses mirror chain.GrantStatusName and the grants_status_check
+	// constraint. "refunded" is a *term* status and is rejected on grants.
+	grantStatuses = []string{"active", "completed", "cancelled"}
+	termStatuses  = []string{"pending", "attested", "released", "disputed", "refunded"}
 )
 
 func pick(r *rand.Rand, values []string) string { return values[r.Intn(len(values))] }

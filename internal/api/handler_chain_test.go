@@ -75,9 +75,14 @@ func TestAssembledHandlerSmoke(t *testing.T) {
 			t.Errorf("%s %s: %v", method, target, err)
 			continue
 		}
+		// 503 is the correct, documented answer for two groups of endpoints in
+		// this bare test server: every /api/admin/* route fails closed because
+		// no admin identity is configured, and /healthz/rpc reports "not
+		// configured" because no Soroban RPC client is attached. Any other
+		// 5xx is a handler-chain fault.
+		expected503 := strings.Contains(target, "/api/admin/") || target == "/healthz/rpc"
 		if resp.StatusCode >= http.StatusInternalServerError &&
-			!(method == http.MethodPost && strings.Contains(target, "/admin/grants/import") &&
-				resp.StatusCode == http.StatusServiceUnavailable) {
+			!(expected503 && resp.StatusCode == http.StatusServiceUnavailable) {
 			t.Errorf("%s %s returned %d", method, target, resp.StatusCode)
 		}
 		// Server-Sent Events endpoints (any version prefix) are open-ended, so
