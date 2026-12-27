@@ -17,15 +17,30 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/config"
 	"github.com/tetedu/tuitio-backend/internal/indexer"
 	"github.com/tetedu/tuitio-backend/internal/log"
+	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/notify"
 	"github.com/tetedu/tuitio-backend/internal/otel"
 	"github.com/tetedu/tuitio-backend/internal/reconcile"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/tlsutil"
+	"github.com/tetedu/tuitio-backend/internal/webhook"
 )
 
 func main() {
 	log.SetDefault(log.New(os.Getenv("LOG_FORMAT")))
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	shutdownTracing, err := telemetry.Setup(ctx, "0.0.1")
+	if err != nil {
+		slog.Default().Error("telemetry setup failed", "error", err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = shutdownTracing(context.Background())
+	}()
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -33,22 +48,6 @@ func main() {
 		os.Exit(1)
 	}
 	log.LogConfig(context.Background(), cfg)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	shutdownTracing, err := otel.Init(ctx, "tuitio-backend")
-	if err != nil {
-		slog.Default().Error("otel init failed", "error", err)
-		os.Exit(1)
-	}
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := shutdownTracing(shutdownCtx); err != nil {
-			slog.Default().Warn("otel shutdown", "error", err)
-		}
-	}()
 
 	st, err := store.ConnectWithRetry(ctx, cfg.DatabaseURL,
 		time.Duration(cfg.DBConnectMaxWaitSeconds)*time.Second,
@@ -61,12 +60,25 @@ func main() {
 		os.Exit(1)
 	}
 	defer st.Close()
+	go monitorDatabasePool(ctx, st)
 
+	rpcHTTP := &http.Client{Timeout: 30 * time.Second}
+	if cfg.RPCTLSPins != "" {
+		pins, err := tlsutil.ParsePins(cfg.RPCTLSPins)
+		if err != nil {
+			slog.Default().Error("invalid Stellar RPC TLS pins", "error", err)
+			os.Exit(1)
+		}
+		rpcHTTP.Transport = pins.Transport(http.DefaultTransport.(*http.Transport))
+	}
 	client := rpc.New(cfg.RpcURL)
+	client.SetHTTPClient(rpcHTTP)
+	client.SetCredentials(cfg.RPCCredentials)
 	ix := indexer.New(client, st,
 		[]string{cfg.RegistryContract, cfg.EscrowContract},
 		time.Duration(cfg.PollSeconds)*time.Second,
 		cfg.StartLedger,
+		cfg.BatchSize,
 	)
 
 	// Live-activity broker: the indexer publishes each recorded activity and the
@@ -74,6 +86,14 @@ func main() {
 	// client stall never backs up the indexer.
 	broker := activity.NewBroker(256)
 	ix.SetBroker(broker)
+	// Webhook dispatcher: queues signed deliveries for grant state changes and
+	// retries failures with exponential backoff.
+	webhooks := webhook.New(st, webhook.Options{
+		MaxAttempts: cfg.WebhookMaxAttempts,
+		BaseBackoff: time.Duration(cfg.WebhookBaseBackoffSecs) * time.Second,
+		Poll:        time.Duration(cfg.WebhookPollSeconds) * time.Second,
+	})
+	ix.SetWebhookService(webhooks)
 	// Simulation needs an existing account to name as the transaction source;
 	// it neither signs nor submits, so any funded address works.
 	reconcileSource := os.Getenv("RECONCILE_SOURCE")
@@ -81,6 +101,8 @@ func main() {
 		reconcileSource = "GCPYAUYJNA3FQDJBEKCVHAD5TQYLNIZVNQHVVB4ZLK76B4K3EQPLBLEH"
 	}
 	reader := chain.NewReader(cfg.RpcURL, reconcileSource)
+	reader.SetHTTPClient(rpcHTTP)
+	reader.SetCredentials(cfg.RPCCredentials)
 	esc := chain.NewEscrow(reader, cfg.EscrowContract)
 	reg := chain.NewRegistry(reader, cfg.RegistryContract)
 
@@ -97,33 +119,90 @@ func main() {
 		},
 	)
 	ix.SetGapHandler(func(ctx context.Context) { super.Trigger(ctx) })
-	super.StartPeriodic(ctx, time.Duration(cfg.ReconcileIntervalSeconds)*time.Second)
+	if cfg.IndexerEnabled {
+		super.StartPeriodic(ctx, time.Duration(cfg.ReconcileIntervalSeconds)*time.Second)
+	} else {
+		slog.Default().Info("indexer disabled")
+	}
 
-	// Reload log level on SIGHUP so production can be made verbose without a
-	// redeploy: `kill -HUP <pid>` or update LOG_LEVEL and signal.
+	reloadConfig := func() error {
+		next, err := config.Load()
+		if err != nil {
+			return err
+		}
+		if next.DatabaseURL != cfg.DatabaseURL {
+			opts := store.PoolConfig{MaxConns: next.DBMaxConns, MaxConnLifetimeSecs: next.DBMaxConnLifetimeSeconds}
+			if err := st.ReloadDatabaseURL(ctx, next.DatabaseURL, opts); err != nil {
+				return err
+			}
+		}
+		if next.RPCTLSPins != cfg.RPCTLSPins {
+			rpcHTTP.Transport = http.DefaultTransport.(*http.Transport)
+			if next.RPCTLSPins != "" {
+				pins, err := tlsutil.ParsePins(next.RPCTLSPins)
+				if err != nil {
+					return err
+				}
+				rpcHTTP.Transport = pins.Transport(http.DefaultTransport.(*http.Transport))
+			}
+		}
+		cfg = next
+		client.SetCredentials(cfg.RPCCredentials)
+		reader.SetCredentials(cfg.RPCCredentials)
+		log.SetLevel(log.ParseLevel(os.Getenv("LOG_LEVEL")))
+		slog.Default().Info("runtime configuration reloaded",
+			"rpc_credentials", len(cfg.RPCCredentials),
+			"api_signing_keys", len(cfg.APISigningKeys))
+		return nil
+	}
+
+	// Reload runtime configuration on SIGHUP. LOG_LEVEL and secret
+	// environment values are re-read without restarting the process.
 	go func() {
 		sighup := make(chan os.Signal, 1)
 		signal.Notify(sighup, syscall.SIGHUP)
 		for range sighup {
-			lvl := log.ParseLevel(os.Getenv("LOG_LEVEL"))
-			log.SetLevel(lvl)
-			slog.Default().Info("log level reloaded", "level", lvl.String())
+			if err := reloadConfig(); err != nil {
+				slog.Default().Error("runtime configuration reload failed", "error", err)
+			}
 		}
 	}()
 
-	go ix.Run(ctx)
+	if cfg.IndexerEnabled {
+		go ix.Run(ctx)
+	}
+	go webhooks.Run(ctx)
 
 	// Deliver queued subscription notifications to webhook subscribers. SSE
 	// notifications are delivered by GET /api/subscriptions/stream.
 	go notify.NewDispatcher(st).Run(ctx)
 
+	apiServer := api.New(st).
+		SetActivityBroker(broker).
+		WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds) * time.Second)
+	if cfg.AuthEnabled {
+		apiServer = apiServer.WithAuth(api.AuthConfig{
+			JWKSURL:  cfg.AuthJWKSURL,
+			Issuer:   cfg.AuthIssuer,
+			Audience: cfg.AuthAudience,
+			APIKeys:  st,
+		})
+	} else {
+		apiServer = apiServer.WithoutAuth()
+	}
+	slog.Default().Info("api authentication", "mode", cfg.AuthMode())
+
 	srv := &http.Server{
 		Addr: net.JoinHostPort(cfg.Host, cfg.Port),
-		Handler: api.NewHandler(api.New(st).
-			SetActivityBroker(broker).
-			WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds)*time.Second),
+		Handler: api.NewHandler(apiServer.
+			SetGrantStateReader(esc).
+			SetRPCClient(client).
+			WithAccessLogSampleRate(cfg.AccessLogSampleRate),
 			cfg.AllowedOrigins, cfg.CacheMaxAge),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	// Dropping SSE clients here (rather than waiting for the shutdown timeout
 	// to kill their connections) lets them see a clean stream end.
@@ -144,4 +223,23 @@ func main() {
 		slog.Default().Error("api shutdown", "error", err)
 	}
 	os.Exit(0)
+}
+
+func monitorDatabasePool(ctx context.Context, st *store.Store) {
+	record := func() {
+		acquired, maximum := st.ConnectionPoolStats()
+		metrics.RecordDatabasePoolStats(acquired, maximum)
+	}
+	record()
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			record()
+		}
+	}
 }

@@ -1,0 +1,280 @@
+# Database data model
+
+The read model is created and upgraded by the `schema` DDL in
+[`internal/store/store.go`](../internal/store/store.go). The tables below show
+the final schema after all `ALTER TABLE` statements in that DDL have run.
+Postgres types are written as declared; nullable columns are marked `NULL`.
+
+The Go test `TestDataModelDocsMatchSchema` compares this page's schema checksum
+with the embedded DDL, so changes to the schema require an intentional update
+to this reference. Run `go test ./internal/store` after editing either.
+
+<!-- schema-sha256: 0ce8c1c1c70d8ef10a717527054a9fa6ebf84e703b7f0775a53eb756949bcc3a -->
+
+## Entity relationship diagram
+
+```mermaid
+flowchart LR
+    contracts["Soroban contracts"]
+    indexer["Event indexer"]
+    state["indexer_state"]
+    institutions["institutions"]
+    grants["grants"]
+    terms["terms"]
+    activity["activity (audit log)"]
+
+    contracts -->|events| indexer
+    indexer -->|cursor and progress| state
+    indexer -->|decoded events| institutions
+    indexer -->|decoded events| grants
+    indexer -->|decoded events| terms
+    indexer -->|event payload and XDR| activity
+    grants -. "institution address; logical, not FK" .-> institutions
+    terms -. "grant_id; logical, not FK" .-> grants
+```
+
+Events are read from Soroban contracts and applied to the three entity tables;
+the separate `activity` table retains decoded events for the audit feed. The
+dashed relationships are logical associations only. The schema deliberately
+does not declare foreign keys between the indexed records.
+
+## Tables
+
+### `indexer_state`
+
+Tracks the single indexer cursor, chain tip, data freshness, skipped history,
+and last reconciliation. Startup inserts the singleton row with `id = 1`.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `INT` | Primary key; `NOT NULL`; default `1`; check `id = 1` |
+| `cursor_ledger` | `BIGINT` | `NOT NULL`; default `0` |
+| `chain_tip` | `BIGINT` | `NOT NULL`; default `0` |
+| `updated_at` | `TIMESTAMPTZ` | Nullable |
+| `last_gap_from` | `BIGINT` | Nullable |
+| `last_gap_to` | `BIGINT` | Nullable |
+| `last_gap_at` | `TIMESTAMPTZ` | Nullable |
+| `last_reconcile_at` | `TIMESTAMPTZ` | Nullable |
+| `last_reconcile_repairs` | `INT` | Nullable |
+
+### `institutions`
+
+One row per institution registered by the protocol.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `address` | `TEXT` | Primary key; `NOT NULL` |
+| `payout` | `TEXT` | `NOT NULL` |
+| `name` | `TEXT` | `NOT NULL` |
+| `country` | `TEXT` | `NOT NULL` |
+| `status` | `TEXT` | `NOT NULL`; default `'pending'` |
+| `registered_at` | `BIGINT` | `NOT NULL`; default `0` |
+
+### `grants`
+
+One row per indexed grant. `institution` is the associated institution
+address, but is not a database foreign key.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `grant_id` | `BIGINT` | Primary key; `NOT NULL` |
+| `sponsor` | `TEXT` | `NOT NULL` |
+| `beneficiary` | `TEXT` | `NOT NULL` |
+| `institution` | `TEXT` | `NOT NULL`; logical association to `institutions.address` |
+| `token` | `TEXT` | `NOT NULL` |
+| `term_amount` | `BIGINT` | `NOT NULL` |
+| `terms_total` | `INT` | `NOT NULL` |
+| `next_term` | `INT` | `NOT NULL`; default `0` |
+| `status` | `TEXT` | `NOT NULL`; default `'active'` |
+| `created_at` | `BIGINT` | `NOT NULL` |
+
+### `terms`
+
+One row per grant milestone. The composite primary key identifies a term within
+its grant. `grant_id` is not declared as a database foreign key.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `grant_id` | `BIGINT` | `NOT NULL`; first column of composite primary key |
+| `term_index` | `INT` | `NOT NULL`; second column of composite primary key |
+| `status` | `TEXT` | `NOT NULL` |
+| `attested_at` | `BIGINT` | `NOT NULL`; default `0` |
+| `release_after` | `BIGINT` | `NOT NULL`; default `0` |
+
+**Primary key:** (`grant_id`, `term_index`).
+
+### `activity`
+
+Append-only audit records for decoded contract events. The optional `event_xdr`
+column preserves the event's raw XDR representation.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `event_key` | `TEXT` | Primary key; `NOT NULL` |
+| `ledger` | `BIGINT` | `NOT NULL` |
+| `tx_hash` | `TEXT` | `NOT NULL` |
+| `contract` | `TEXT` | `NOT NULL` |
+| `event` | `TEXT` | `NOT NULL` |
+| `payload` | `JSONB` | `NOT NULL` |
+| `seen_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+| `event_xdr` | `TEXT` | Nullable |
+| `event_id` | `TEXT` | `NOT NULL`; default `''` |
+| `ledger_closed_at` | `TIMESTAMPTZ` | Nullable |
+| `id` | `BIGSERIAL` | `NOT NULL`; unique |
+
+### `reviews`
+
+Sponsor reviews of an institution, one per sponsor and institution. Each review
+is tied to a grant the sponsor actually funded.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `sponsor` | `TEXT` | `NOT NULL` |
+| `institution` | `TEXT` | `NOT NULL`; references `institutions(address)` `ON DELETE CASCADE` |
+| `grant_id` | `BIGINT` | `NOT NULL`; references `grants(grant_id)` `ON DELETE CASCADE` |
+| `rating` | `SMALLINT` | `NOT NULL`; `CHECK (rating BETWEEN 1 AND 5)` |
+| `review_text` | `TEXT` | `NOT NULL` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+`UNIQUE (sponsor, institution)`. The aggregate columns `institutions.average_rating`
+and `institutions.rating_count` are derived from this table.
+
+### `api_keys`
+
+Hashed API credentials accepted by the auth middleware. Only the hash is stored,
+so a leaked row cannot be replayed as a credential.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `key_hash` | `TEXT` | Primary key |
+| `name` | `TEXT` | `NOT NULL` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+| `revoked_at` | `TIMESTAMPTZ` | Nullable; non-null means revoked |
+
+### `subscriptions`
+
+Per-address subscriptions to a grant or institution, delivered over webhook or
+Server-Sent Events.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `address` | `TEXT` | `NOT NULL` |
+| `target_type` | `TEXT` | `NOT NULL`; `CHECK (target_type IN ('grant', 'institution'))` |
+| `target_id` | `TEXT` | `NOT NULL` |
+| `channel` | `TEXT` | `NOT NULL`; `CHECK (channel IN ('webhook', 'sse'))` |
+| `webhook_url` | `TEXT` | `NOT NULL`; default `''` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+`UNIQUE (address, target_type, target_id, channel, webhook_url)`.
+
+### `notifications`
+
+Outbound notification queue for `subscriptions`, retried until delivered.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `subscription_id` | `BIGINT` | `NOT NULL`; references `subscriptions(id)` `ON DELETE CASCADE` |
+| `event_key` | `TEXT` | `NOT NULL` |
+| `ledger` | `BIGINT` | `NOT NULL` |
+| `tx_hash` | `TEXT` | `NOT NULL` |
+| `contract` | `TEXT` | `NOT NULL` |
+| `event` | `TEXT` | `NOT NULL` |
+| `payload` | `JSONB` | `NOT NULL` |
+| `channel` | `TEXT` | `NOT NULL` |
+| `webhook_url` | `TEXT` | `NOT NULL`; default `''` |
+| `status` | `TEXT` | `NOT NULL`; default `'pending'` |
+| `attempts` | `INT` | `NOT NULL`; default `0` |
+| `last_error` | `TEXT` | `NOT NULL`; default `''` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+| `delivered_at` | `TIMESTAMPTZ` | Nullable |
+
+`UNIQUE (subscription_id, event_key)` makes delivery idempotent per event.
+
+### `notification_preferences`
+
+Per-sponsor opt-outs by notification kind. All kinds default to enabled.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `sponsor_address` | `TEXT` | Primary key |
+| `attestation` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `dispute` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `release` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `expiry` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `updated_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+### `webhook_subscriptions`
+
+Registered webhook endpoints. `secret` signs each delivery so a receiver can
+verify the request came from this service.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `url` | `TEXT` | `NOT NULL` |
+| `secret` | `TEXT` | `NOT NULL` |
+| `events` | `TEXT[]` | `NOT NULL` |
+| `active` | `BOOLEAN` | `NOT NULL`; default `TRUE` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+### `webhook_deliveries`
+
+Delivery attempts per webhook subscription, with the backoff schedule.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `subscription_id` | `BIGINT` | `NOT NULL`; references `webhook_subscriptions(id)` `ON DELETE CASCADE` |
+| `event_key` | `TEXT` | `NOT NULL` |
+| `event` | `TEXT` | `NOT NULL` |
+| `grant_id` | `BIGINT` | `NOT NULL`; default `0` |
+| `payload` | `JSONB` | `NOT NULL` |
+| `status` | `TEXT` | `NOT NULL`; default `'pending'` |
+| `attempts` | `INT` | `NOT NULL`; default `0` |
+| `last_status_code` | `INT` | Nullable |
+| `last_error` | `TEXT` | Nullable |
+| `next_attempt_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+### `dead_letters`
+
+Events the indexer could not decode. A contract or schema change that breaks
+decoding stays visible and inspectable here instead of being logged and skipped.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key |
+| `ledger` | `BIGINT` | `NOT NULL` |
+| `tx_hash` | `TEXT` | `NOT NULL` |
+| `contract` | `TEXT` | `NOT NULL` |
+| `raw_event` | `JSONB` | `NOT NULL` |
+| `error` | `TEXT` | `NOT NULL` |
+| `seen_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+
+## Indexes
+
+Primary keys create their corresponding unique B-tree indexes. The schema also
+creates these explicit indexes:
+
+| Index | Table | Columns and order | Purpose |
+|---|---|---|---|
+| `activity_ledger_idx` | `activity` | (`ledger` DESC) | Recent activity ordering |
+| `activity_id_idx` | `activity` | (`id`) | Unique; the Server-Sent Events replay cursor |
+| `activity_replay_idx` | `activity` | (`id`, `contract`, `event`) | Replaying a filtered stream from a `Last-Event-ID` |
+| `grants_sponsor_idx` | `grants` | (`sponsor`, `grant_id` DESC) | Sponsor filter and grant ordering |
+| `grants_institution_idx` | `grants` | (`institution`, `grant_id` DESC) | Institution filter and grant ordering |
+| `grants_status_idx` | `grants` | (`status`, `grant_id` DESC) | Status filter and grant ordering |
+| `institutions_registered_idx` | `institutions` | (`registered_at` DESC, `address` DESC) | Institution keyset pagination |
+
+## Constraints and relationships
+
+- Primary keys: `indexer_state.id`, `institutions.address`, `grants.grant_id`,
+  `activity.event_key`, and the composite `terms(grant_id, term_index)`.
+- The singleton indexer row is constrained to `id = 1`.
+- Required fields, defaults, and nullable columns are listed in each table.
+- There are no foreign-key constraints or additional unique/check constraints.
+  The relationships between grants, institutions, terms, and activity are
+  maintained by event application and reconciliation in the service.

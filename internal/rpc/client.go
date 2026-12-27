@@ -7,19 +7,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
-	"github.com/tetedu/tuitio-backend/internal/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+
+	"github.com/tetedu/tuitio-backend/internal/telemetry"
 )
 
 type Client struct {
-	url  string
-	http *http.Client
+	url           string
+	http          *http.Client
+	credentialsMu sync.RWMutex
+	credentials   []string
 }
 
 func New(url string) *Client {
@@ -27,6 +33,25 @@ func New(url string) *Client {
 		url:  url,
 		http: &http.Client{Timeout: 30 * time.Second},
 	}
+}
+
+func (c *Client) SetHTTPClient(client *http.Client) {
+	c.http = client
+}
+
+func (c *Client) SetCredentials(credentials []string) {
+	c.credentialsMu.Lock()
+	c.credentials = append([]string(nil), credentials...)
+	c.credentialsMu.Unlock()
+}
+
+func (c *Client) credential() string {
+	c.credentialsMu.RLock()
+	defer c.credentialsMu.RUnlock()
+	if len(c.credentials) == 0 {
+		return ""
+	}
+	return c.credentials[0]
 }
 
 type rpcRequest struct {
@@ -142,6 +167,14 @@ func (c *Client) call(ctx context.Context, method string, params rpcParams, out 
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if credential := c.credential(); credential != "" {
+		if strings.HasPrefix(strings.ToLower(credential), "bearer ") ||
+			strings.HasPrefix(strings.ToLower(credential), "basic ") {
+			req.Header.Set("Authorization", credential)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+credential)
+		}
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -164,28 +197,99 @@ func (c *Client) call(ctx context.Context, method string, params rpcParams, out 
 
 // LatestLedger returns the current chain tip.
 func (c *Client) LatestLedger(ctx context.Context) (uint32, error) {
+	ctx, span := telemetry.Tracer("rpc").Start(ctx, "rpc.LatestLedger")
+	defer span.End()
 	var res getLatestLedgerResult
 	if err := c.call(ctx, "getLatestLedger", rpcParams{}, &res); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return 0, err
 	}
 	if res.LatestLedger != 0 {
+		span.SetAttributes(attribute.Int("rpc.ledger", int(res.LatestLedger)))
 		return res.LatestLedger, nil
 	}
+	span.SetAttributes(attribute.Int("rpc.ledger", int(res.Sequence)))
 	return res.Sequence, nil
+}
+
+// Ping reports whether the Soroban RPC endpoint is reachable and answering
+// JSON-RPC calls, independent of whether the database behind the API is up.
+// It reuses getLatestLedger — the cheapest call the client already makes —
+// rather than adding a second RPC method just to probe liveness.
+func (c *Client) Ping(ctx context.Context) error {
+	_, err := c.LatestLedger(ctx)
+	return err
 }
 
 // Events returns contract events for the two Tuitio contracts starting at
 // startLedger. The RPC caps the ledger span per request, so callers page by
-// advancing startLedger past the highest ledger seen.
-func (c *Client) Events(ctx context.Context, startLedger uint32, contracts []string) ([]Event, uint32, error) {
+// advancing startLedger past the highest ledger seen. An optional limit
+// overrides the default batch size of 100.
+func (c *Client) Events(ctx context.Context, startLedger uint32, contracts []string, limit ...uint32) ([]Event, uint32, error) {
+	ctx, span := telemetry.Tracer("rpc").Start(ctx, "rpc.Events")
+	defer span.End()
+	span.SetAttributes(attribute.Int("rpc.start_ledger", int(startLedger)))
 	var res getEventsResult
+	batchSize := uint32(100)
+	if len(limit) > 0 && limit[0] > 0 {
+		batchSize = limit[0]
+	}
 	params := rpcParams{
 		StartLedger: startLedger,
 		Filters:     []EventFilter{{Type: "contract", ContractIDs: contracts}},
-		Limit:       100,
+		Limit:       batchSize,
 	}
 	if err := c.call(ctx, "getEvents", params, &res); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return nil, 0, err
 	}
+	span.SetAttributes(
+		attribute.Int("rpc.events_returned", len(res.Events)),
+		attribute.Int("rpc.latest_ledger", int(res.LatestLedger)),
+	)
 	return res.Events, res.LatestLedger, nil
+}
+
+type getNetworkResult struct {
+	FriendbotURL    string `json:"friendbotUrl"`
+	Passphrase      string `json:"passphrase"`
+	ProtocolVersion uint32 `json:"protocolVersion"`
+}
+
+// Network returns the network passphrase reported by the RPC node.
+func (c *Client) Network(ctx context.Context) (string, error) {
+	var res getNetworkResult
+	if err := c.call(ctx, "getNetwork", rpcParams{}, &res); err != nil {
+		return "", err
+	}
+	return res.Passphrase, nil
+}
+
+// contractRe matches a valid Stellar contract address: starts with C, 56 base-32 chars total.
+var contractRe = regexp.MustCompile(`^C[A-Z2-7]{55}$`)
+
+// CheckNetworkAndContracts logs the RPC network passphrase, warns if it does
+// not match expectedPassphrase (when non-empty), and validates that every
+// address in contracts looks like a contract address.
+func (c *Client) CheckNetworkAndContracts(ctx context.Context, expectedPassphrase string, contracts []string) error {
+	passphrase, err := c.Network(ctx)
+	if err != nil {
+		slog.Default().Warn("could not read network passphrase from RPC", "error", err)
+	} else {
+		slog.Default().Info("soroban network", "passphrase", passphrase)
+		if expectedPassphrase != "" && passphrase != expectedPassphrase {
+			slog.Default().Warn("network passphrase mismatch",
+				"expected", expectedPassphrase,
+				"got", passphrase)
+		}
+	}
+	for _, addr := range contracts {
+		if !contractRe.MatchString(addr) {
+			slog.Default().Warn("contract address does not look like a Stellar contract ID",
+				"address", addr)
+		}
+	}
+	return nil
 }

@@ -118,3 +118,46 @@ func TestMultipleSubscribersEachReceive(t *testing.T) {
 		t.Fatal("subscriber 2 missed event")
 	}
 }
+
+func TestFilteredSubscriberOnlyReceivesMatches(t *testing.T) {
+	b := NewBroker(4)
+	ch, cancel := b.SubscribeFiltered(func(ev Event) bool {
+		return ev.Contract == "CESCROW" && ev.Event == "TermAttested"
+	})
+	defer cancel()
+
+	b.Publish(Event{ID: 1, Contract: "CREGISTRY", Event: "TermAttested"})
+	b.Publish(Event{ID: 2, Contract: "CESCROW", Event: "GrantCreated"})
+	b.Publish(Event{ID: 3, Contract: "CESCROW", Event: "TermAttested"})
+
+	select {
+	case got := <-ch:
+		if got.ID != 3 {
+			t.Fatalf("received event id %d, want only matching id 3", got.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for matching event")
+	}
+}
+
+func TestFilteredSubscriberDoesNotBufferNonMatches(t *testing.T) {
+	b := NewBroker(1)
+	ch, cancel := b.SubscribeFiltered(func(ev Event) bool { return ev.Event == "keep" })
+	defer cancel()
+
+	for i := int64(1); i <= 10; i++ {
+		b.Publish(Event{ID: i, Event: "drop"})
+	}
+	if len(ch) != 0 {
+		t.Fatalf("filtered-out events occupied buffer: len = %d", len(ch))
+	}
+	b.Publish(Event{ID: 11, Event: "keep"})
+	select {
+	case got := <-ch:
+		if got.ID != 11 {
+			t.Fatalf("received id %d, want 11", got.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("matching event not delivered")
+	}
+}
