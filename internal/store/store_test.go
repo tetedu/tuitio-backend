@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 )
@@ -84,6 +85,28 @@ func findGrant(t *testing.T, st *Store, id int64) Grant {
 	return g
 }
 
+func TestImportGrantsRollsBackAsOneTransaction(t *testing.T) {
+	st := newTestStore(t)
+	err := st.ImportGrants(context.Background(), []Grant{
+		{
+			GrantID: 10, Sponsor: "GSPONSOR", Beneficiary: "GSTUDENT",
+			Institution: "GSCHOOL", Token: "CTOKEN", TermAmount: 100,
+			TermsTotal: 1, Status: "active", CreatedAt: 1000,
+		},
+		{
+			GrantID: 11, Sponsor: "GSPONSOR", Beneficiary: "GSTUDENT",
+			Institution: "GSCHOOL", Token: "CTOKEN", TermAmount: 100,
+			TermsTotal: 1 << 31, Status: "active", CreatedAt: 1000,
+		},
+	})
+	if err == nil {
+		t.Fatal("ImportGrants succeeded with an out-of-range row")
+	}
+	if _, err := st.Grant(context.Background(), 10); err == nil {
+		t.Fatal("first grant persisted after the second grant failed")
+	}
+}
+
 func TestConnectWithPoolConfig(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
@@ -91,7 +114,7 @@ func TestConnectWithPoolConfig(t *testing.T) {
 		RuntimePath(dir).
 		DataPath(dir + "/data").
 		Username("tuitio").Password("tuitio").Database("tuitio").
-		Port(9877).
+		Port(9883).
 		Logger(io.Discard)
 	pg := embeddedpostgres.NewDatabase(cfg)
 	if err := pg.Start(); err != nil {
@@ -99,7 +122,7 @@ func TestConnectWithPoolConfig(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pg.Stop() })
 
-	st, err := Connect(context.Background(), "postgres://tuitio:tuitio@localhost:9877/tuitio?sslmode=disable", PoolConfig{
+	st, err := Connect(context.Background(), "postgres://tuitio:tuitio@localhost:9883/tuitio?sslmode=disable", PoolConfig{
 		MaxConns:            2,
 		MaxConnLifetimeSecs: 60,
 	})
@@ -326,11 +349,41 @@ func TestIndexerStatusReportsProgressAndGaps(t *testing.T) {
 
 // The chain tip must never move backwards, so a stale reading cannot make a
 // healthy indexer look like it is lagging.
+func TestRecordDeadLetterPersistsAndCounts(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	n, err := st.DeadLetterCount(ctx)
+	if err != nil {
+		t.Fatalf("dead letter count: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("initial dead letter count = %d, want 0", n)
+	}
+
+	raw := map[string]any{"ledger": 200, "topic": []string{"AAAA"}}
+	if err := st.RecordDeadLetter(ctx, 200, "tx-bad", "escrow", raw, "unmarshal: unexpected type"); err != nil {
+		t.Fatalf("record dead letter: %v", err)
+	}
+	if err := st.RecordDeadLetter(ctx, 201, "tx-bad-2", "registry", raw, "unmarshal: unexpected type"); err != nil {
+		t.Fatalf("record dead letter: %v", err)
+	}
+
+	n, err = st.DeadLetterCount(ctx)
+	if err != nil {
+		t.Fatalf("dead letter count: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("dead letter count = %d, want 2", n)
+	}
+}
+
 func TestRecordActivityPersistsEventXDR(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
 
-	err := st.RecordActivity(ctx, 500, "txABC", "escrow", "term_attested", map[string]string{"k": "v"}, "AAAAAQ==")
+	closedAt := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+	_, _, err := st.RecordActivity(ctx, 500, "evt-500", "txABC", "escrow", "term_attested", map[string]string{"k": "v"}, "AAAAAQ==", closedAt)
 	if err != nil {
 		t.Fatalf("record activity with xdr: %v", err)
 	}
@@ -344,9 +397,12 @@ func TestRecordActivityPersistsEventXDR(t *testing.T) {
 	if acts[0].EventXDR == nil || *acts[0].EventXDR != "AAAAAQ==" {
 		t.Errorf("event_xdr = %v, want AAAAAQ==", acts[0].EventXDR)
 	}
+	if acts[0].EventID != "evt-500" || acts[0].LedgerClosedAt == nil || !acts[0].LedgerClosedAt.Equal(closedAt) {
+		t.Errorf("activity event metadata = id:%q closed_at:%v", acts[0].EventID, acts[0].LedgerClosedAt)
+	}
 
 	// Without XDR the column is null.
-	err = st.RecordActivity(ctx, 501, "txDEF", "escrow", "grant_created", map[string]string{"x": "y"}, "")
+	_, _, err = st.RecordActivity(ctx, 501, "evt-501", "txDEF", "escrow", "grant_created", map[string]string{"x": "y"}, "", time.Time{})
 	if err != nil {
 		t.Fatalf("record activity without xdr: %v", err)
 	}
@@ -358,6 +414,50 @@ func TestRecordActivityPersistsEventXDR(t *testing.T) {
 		if a.Ledger == 501 && a.EventXDR != nil {
 			t.Errorf("expected nil event_xdr for ledger 501, got %q", *a.EventXDR)
 		}
+	}
+}
+
+// RecordActivityEvent returns a monotonic id for each new row, reports
+// duplicates as inserted=false with the original id, and ActivityAfter replays
+// newer rows in id order with optional contract/event filters.
+func TestRecordActivityEventIDsAndReplay(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	id1, inserted, err := st.RecordActivityEvent(ctx, 100, "tx1", "registry", "institution_registered", map[string]string{"a": "1"}, "")
+	if err != nil || !inserted {
+		t.Fatalf("first insert: id=%d inserted=%v err=%v", id1, inserted, err)
+	}
+	id2, inserted, err := st.RecordActivityEvent(ctx, 101, "tx2", "escrow", "term_attested", map[string]string{"b": "2"}, "")
+	if err != nil || !inserted {
+		t.Fatalf("second insert: id=%d inserted=%v err=%v", id2, inserted, err)
+	}
+	if id2 <= id1 {
+		t.Fatalf("ids not monotonic: first=%d second=%d", id1, id2)
+	}
+
+	dupID, inserted, err := st.RecordActivityEvent(ctx, 100, "tx1", "registry", "institution_registered", map[string]string{"a": "1"}, "")
+	if err != nil {
+		t.Fatalf("duplicate insert: %v", err)
+	}
+	if inserted || dupID != id1 {
+		t.Fatalf("duplicate: id=%d inserted=%v, want id=%d inserted=false", dupID, inserted, id1)
+	}
+
+	all, err := st.ActivityAfter(ctx, id1, "", "", 500)
+	if err != nil {
+		t.Fatalf("ActivityAfter all: %v", err)
+	}
+	if len(all) != 1 || all[0].ID != id2 {
+		t.Fatalf("ActivityAfter all = %+v, want only id %d", all, id2)
+	}
+
+	filtered, err := st.ActivityAfter(ctx, 0, "registry", "institution_registered", 500)
+	if err != nil {
+		t.Fatalf("ActivityAfter filtered: %v", err)
+	}
+	if len(filtered) != 1 || filtered[0].ID != id1 {
+		t.Fatalf("ActivityAfter filtered = %+v, want only id %d", filtered, id1)
 	}
 }
 

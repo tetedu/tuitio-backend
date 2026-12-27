@@ -2,20 +2,78 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+	"github.com/jackc/pgx/v5"
 	"github.com/tetedu/tuitio-backend/internal/activity"
+	"github.com/tetedu/tuitio-backend/internal/chain"
+	"github.com/tetedu/tuitio-backend/internal/log"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/testfixtures"
 )
+
+// fakeRPC is a minimal rpcPinger for exercising GET /healthz/rpc without a
+// real Soroban RPC endpoint.
+type fakeRPC struct{ err error }
+
+func (f fakeRPC) Ping(ctx context.Context) error { return f.err }
+
+// TestHealthRPCUnconfiguredReports503 asserts the endpoint fails closed when
+// no RPC client was attached, matching how /healthz behaves without a store.
+func TestHealthRPCUnconfiguredReports503(t *testing.T) {
+	srv := &Server{}
+	rec := httptest.NewRecorder()
+	srv.healthRPC(rec, httptest.NewRequest(http.MethodGet, "/healthz/rpc", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+}
+
+// TestHealthRPCReachable asserts a healthy RPC client reports 200, distinct
+// from the database check in /healthz.
+func TestHealthRPCReachable(t *testing.T) {
+	srv := &Server{rpc: fakeRPC{}}
+	rec := httptest.NewRecorder()
+	srv.healthRPC(rec, httptest.NewRequest(http.MethodGet, "/healthz/rpc", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+}
+
+// TestHealthRPCUnreachableReports503 asserts an RPC error — the scenario this
+// issue exists to diagnose — surfaces as 503 with the error visible in the body,
+// without touching the database check at all.
+func TestHealthRPCUnreachableReports503(t *testing.T) {
+	srv := &Server{rpc: fakeRPC{err: errors.New("dial tcp: connection refused")}}
+	rec := httptest.NewRecorder()
+	srv.healthRPC(rec, httptest.NewRequest(http.MethodGet, "/healthz/rpc", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body["status"] != "unreachable" {
+		t.Errorf("status field = %q, want unreachable", body["status"])
+	}
+	if !strings.Contains(body["error"], "connection refused") {
+		t.Errorf("error field = %q, want it to mention the underlying error", body["error"])
+	}
+}
 
 // TestRoutesAreWired verifies every advertised route resolves to a handler
 // rather than a 404 from an unregistered pattern.
@@ -23,10 +81,12 @@ func TestRoutesAreWired(t *testing.T) {
 	srv := &Server{store: nil}
 	mux := srv.routesMux()
 	paths := []string{
-		"/healthz", "/readyz", "/api/institutions", "/api/institutions/GTEST",
+		"/healthz", "/healthz/rpc", "/readyz", "/api/institutions", "/api/institutions/GTEST",
 		"/api/institutions/GTEST/stats",
 		"/api/institutions/GTEST/grants",
 		"/api/grants", "/api/grants/due", "/api/grants/0", "/api/grants/0/terms",
+		"/api/grants/0/activity", "/api/search",
+		"/api/grants/0/lifecycle",
 		"/api/activity", "/api/activity/stream", "/api/stats",
 	}
 	for _, p := range paths {
@@ -35,6 +95,10 @@ func TestRoutesAreWired(t *testing.T) {
 		if pattern == "" {
 			t.Errorf("%s: no route registered", p)
 		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/grants/import", nil)
+	if _, pattern := mux.Handler(req); pattern == "" {
+		t.Error("POST /api/admin/grants/import: no route registered")
 	}
 }
 
@@ -82,9 +146,8 @@ func TestKnownQueryParamsAccepted(t *testing.T) {
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
 	dir := t.TempDir()
-	// One port per test file, because `go test ./...` runs packages in
-	// parallel: 9876 store, 9877 indexer/live, 9878-9879 indexer/recovery,
-	// 9881 reconcile, 9882 here.
+	// Each package uses a separate embedded-Postgres port so package tests can
+	// run concurrently locally and in separate CI jobs.
 	cfg := embeddedpostgres.DefaultConfig().
 		RuntimePath(dir).
 		DataPath(dir + "/data").
@@ -102,29 +165,10 @@ func newTestServer(t *testing.T) *Server {
 		t.Fatalf("connect: %v", err)
 	}
 
-	events := []store.Applied{
-		{Event: "institution_registered", Ledger: 100, TxHash: "tx1", Contract: "registry", Decoded: store.UpsertInstitution{
-			Address: "GSCHOOL", Payout: "GSCHOOL", Name: "Kigali Technical College", Country: "RW", Status: "verified", RegisteredAt: 1000,
-		}},
-		{Event: "grant_created", Ledger: 102, TxHash: "tx3", Contract: "escrow", Decoded: store.UpsertGrant{
-			GrantID: 0, Sponsor: "GSPONSOR", Beneficiary: "GSTUDENT", Institution: "GSCHOOL",
-			Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 3, CreatedAt: 2000,
-		}},
-		{Event: "grant_created", Ledger: 103, TxHash: "tx4", Contract: "escrow", Decoded: store.UpsertGrant{
-			GrantID: 1, Sponsor: "GSPONSOR", Beneficiary: "GSTUDENT", Institution: "GSCHOOL",
-			Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 2, CreatedAt: 2100,
-		}},
-		{Event: "term_attested", Ledger: 104, TxHash: "tx5", Contract: "escrow", Decoded: store.UpsertTerm{
-			GrantID: 0, TermIndex: 0, Status: "released", AttestedAt: 3000, ReleaseAfter: 3600,
-		}},
-		{Event: "term_attested", Ledger: 105, TxHash: "tx6", Contract: "escrow", Decoded: store.UpsertTerm{
-			GrantID: 1, TermIndex: 0, Status: "disputed", AttestedAt: 3100, ReleaseAfter: 3700,
-		}},
+	if err := testfixtures.Seed(context.Background(), st, testfixtures.Basic()); err != nil {
+		t.Fatalf("seed fixture: %v", err)
 	}
-	if err := st.Apply(context.Background(), events, 105); err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	return New(st)
+	return New(st).WithoutAuth()
 }
 
 // TestInstitutionGrantsHandler verifies the resource-shaped listing returns
@@ -275,19 +319,12 @@ func TestDueTermsHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	events := []store.Applied{
-		{Event: "institution_registered", Ledger: 1, TxHash: "i1", Contract: "registry", Decoded: store.UpsertInstitution{
-			Address: "GSCHOOL", Payout: "GSCHOOL", Name: "Kigali Technical College", Country: "RW", Status: "verified", RegisteredAt: 10,
-		}},
-		{Event: "grant_created", Ledger: 2, TxHash: "g0", Contract: "escrow", Decoded: store.UpsertGrant{
-			GrantID: 0, Sponsor: "GSP", Beneficiary: "GST", Institution: "GSCHOOL", Token: "CTOKEN", TermAmount: 500000000, TermsTotal: 3, CreatedAt: 100,
-		}},
-		{Event: "term_attested", Ledger: 3, TxHash: "t0", Contract: "escrow", Decoded: store.UpsertTerm{
-			GrantID: 0, TermIndex: 0, Status: "attested", AttestedAt: 200, ReleaseAfter: 1000,
-		}},
-	}
-	if err := st.Apply(context.Background(), events, 3); err != nil {
-		t.Fatalf("apply: %v", err)
+	fixture := testfixtures.DueTerms()
+	fixture.Institutions = fixture.Institutions[:1]
+	fixture.Grants = fixture.Grants[:1]
+	fixture.Terms = fixture.Terms[:1]
+	if err := testfixtures.Seed(context.Background(), st, fixture); err != nil {
+		t.Fatalf("seed due-terms fixture: %v", err)
 	}
 	mux := New(st).Routes()
 
@@ -333,6 +370,92 @@ func TestDueTermsHandler(t *testing.T) {
 	}
 }
 
+type grantStateReaderFunc func(context.Context, uint64) (chain.GrantState, error)
+
+func (f grantStateReaderFunc) Grant(ctx context.Context, id uint64) (chain.GrantState, error) {
+	return f(ctx, id)
+}
+
+func TestImportGrantsValidatesAndUpsertsPerRecord(t *testing.T) {
+	srv := newTestServer(t)
+	states := map[uint64]chain.GrantState{
+		0: {
+			Sponsor: "GSPONSOR2", Beneficiary: "GSTUDENT", Institution: "GSCHOOL",
+			Token: "CTOKEN", TermAmount: 600, TermsTotal: 4, NextTerm: 1,
+			Status: chain.GrantActive, CreatedAt: 2200,
+		},
+		2: {
+			Sponsor: "GSPONSOR", Beneficiary: "GSTUDENT2", Institution: "GSCHOOL",
+			Token: "CTOKEN", TermAmount: 300, TermsTotal: 2, NextTerm: 0,
+			Status: chain.GrantActive, CreatedAt: 2300,
+		},
+		3: {
+			Sponsor: "GSPONSOR", Beneficiary: "GSTUDENT", Institution: "GSCHOOL",
+			Token: "CTOKEN", TermAmount: 900, TermsTotal: 2, NextTerm: 0,
+			Status: chain.GrantActive, CreatedAt: 2400,
+		},
+	}
+	srv.SetGrantStateReader(grantStateReaderFunc(func(_ context.Context, id uint64) (chain.GrantState, error) {
+		state, ok := states[id]
+		if !ok {
+			return chain.GrantState{}, chain.ErrNotFound
+		}
+		return state, nil
+	}))
+
+	body := `[
+		{"grant_id":0,"sponsor":"GSPONSOR2","beneficiary":"GSTUDENT","institution":"GSCHOOL","token":"CTOKEN","term_amount":600,"terms_total":4,"next_term":1,"status":"active","created_at":2200},
+		{"grant_id":2,"sponsor":"GSPONSOR","beneficiary":"GSTUDENT2","institution":"GSCHOOL","token":"CTOKEN","term_amount":300,"terms_total":2,"next_term":0,"status":"active","created_at":2300},
+		{"grant_id":3,"sponsor":"GSPONSOR","beneficiary":"GSTUDENT","institution":"GSCHOOL","token":"CTOKEN","term_amount":901,"terms_total":2,"next_term":0,"status":"active","created_at":2400},
+		{"grant_id":99,"sponsor":"GSPONSOR","beneficiary":"GSTUDENT","institution":"GSCHOOL","token":"CTOKEN","term_amount":100,"terms_total":1,"next_term":0,"status":"active","created_at":2500}
+	]`
+	// Grant import is an audited admin action, so the request carries admin
+	// credentials; without them the route correctly answers 503/401.
+	srv = srv.WithAdminTokens(map[string]string{"alice": aliceToken})
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/grants/import", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var result grantImportResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if result.Total != 4 || result.Succeeded != 2 || result.Failed != 2 {
+		t.Fatalf("result counts = %+v, want total 4, succeeded 2, failed 2", result)
+	}
+	if result.Results[0].Status != "success" || result.Results[1].Status != "success" {
+		t.Fatalf("valid record results = %+v", result.Results[:2])
+	}
+	if result.Results[2].Status != "failure" || result.Results[2].Error != "grant fields do not match contract state: term_amount" {
+		t.Errorf("mismatch result = %+v", result.Results[2])
+	}
+	if result.Results[3].Status != "failure" || result.Results[3].Error != "grant not found in contract state" {
+		t.Errorf("missing grant result = %+v", result.Results[3])
+	}
+
+	updated, err := srv.store.Grant(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("read updated grant: %v", err)
+	}
+	if updated.Sponsor != "GSPONSOR2" || updated.TermAmount != 600 || updated.NextTerm != 1 {
+		t.Errorf("existing grant was not upserted: %+v", updated)
+	}
+	inserted, err := srv.store.Grant(context.Background(), 2)
+	if err != nil {
+		t.Fatalf("read imported grant: %v", err)
+	}
+	if inserted.Beneficiary != "GSTUDENT2" || inserted.CreatedAt != 2300 {
+		t.Errorf("imported grant differs: %+v", inserted)
+	}
+	if _, err := srv.store.Grant(context.Background(), 3); err == nil {
+		t.Error("mismatched grant was inserted")
+	}
+}
+
 // TestInstitutionStatsNotFound confirms an unknown institution 404s rather than
 // returning a fabricated zero record.
 func TestInstitutionStatsNotFound(t *testing.T) {
@@ -348,6 +471,87 @@ func TestInstitutionStatsNotFound(t *testing.T) {
 	}
 }
 
+// TestAPIGoldenResponseShapes snapshots seeded JSON response bodies so public
+// response shapes are reviewed deliberately rather than drifting silently.
+func TestAPIGoldenResponseShapes(t *testing.T) {
+	srv := newTestServer(t)
+	mux := srv.Routes()
+
+	tests := []struct {
+		name string
+		path string
+		want string
+	}{
+		{
+			name: "health",
+			path: "/healthz",
+			// A server built without ldflags reports the buildinfo defaults,
+			// so the shape is fixed even though a release reports real values.
+			want: `{"status":"ok","version":"dev","commit":"unknown"}`,
+		},
+		{
+			name: "institutions",
+			path: "/api/institutions",
+			want: `{"items":[{"address":"GSCHOOL","payout":"GSCHOOL","name":"Kigali Technical College","country":"RW","status":"verified","registered_at":1000}],"next_cursor":"","next_url":""}`,
+		},
+		{
+			name: "institution",
+			path: "/api/institutions/GSCHOOL",
+			want: `{"address":"GSCHOOL","payout":"GSCHOOL","name":"Kigali Technical College","country":"RW","status":"verified","registered_at":1000}`,
+		},
+		{
+			name: "institution_stats",
+			path: "/api/institutions/GSCHOOL/stats",
+			want: `{"address":"GSCHOOL","grants_total":2,"terms_released":1,"terms_refunded":0,"total_released":500000000,"dispute_rate":0.5}`,
+		},
+		{
+			name: "grant",
+			path: "/api/grants/0",
+			want: `{"grant_id":0,"sponsor":"GSPONSOR","beneficiary":"GSTUDENT","institution":"GSCHOOL","token":"CTOKEN","term_amount":500000000,"terms_total":3,"next_term":0,"status":"active","created_at":2000,"locked_amount":1500000000}`,
+		},
+		{
+			name: "terms",
+			path: "/api/grants/0/terms",
+			want: `[{"grant_id":0,"term_index":0,"status":"released","attested_at":3000,"release_after":3600},{"grant_id":0,"term_index":1,"status":"pending","attested_at":0,"release_after":0},{"grant_id":0,"term_index":2,"status":"pending","attested_at":0,"release_after":0}]`,
+		},
+		{
+			name: "due_terms",
+			path: "/api/grants/due?as_of=5000",
+			want: `{"items":[],"as_of":5000}`,
+		},
+		{
+			name: "stats",
+			path: "/api/stats",
+			want: `{"institutions_total":1,"institutions_live":1,"grants_total":2,"grants_active":2,"terms_released":1,"terms_disputed":1,"terms_refunded":0}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+
+			var got any
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			var want any
+			if err := json.Unmarshal([]byte(tt.want), &want); err != nil {
+				t.Fatalf("decode golden: %v", err)
+			}
+			gotJSON, _ := json.Marshal(got)
+			wantJSON, _ := json.Marshal(want)
+			if string(gotJSON) != string(wantJSON) {
+				t.Errorf("response mismatch\n got: %s\nwant: %s", gotJSON, wantJSON)
+			}
+		})
+	}
+}
+
 // TestReadinessReason exercises the readiness decision across its branches
 // without a database, including the staleness boundary.
 func TestReadinessReason(t *testing.T) {
@@ -358,19 +562,33 @@ func TestReadinessReason(t *testing.T) {
 		name     string
 		st       store.IndexerStatus
 		maxStale time.Duration
+		maxLag   int64
 		want     string
 	}{
-		{"never synced", store.IndexerStatus{UpdatedAt: nil}, 120 * time.Second, "indexer has not synced yet"},
-		{"fresh", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(5)}, 120 * time.Second, ""},
-		{"at the boundary is still ready", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(120)}, 120 * time.Second, ""},
-		{"past the boundary is stale", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(121)}, 120 * time.Second, "indexer stale"},
+		{"never synced", store.IndexerStatus{UpdatedAt: nil}, 120 * time.Second, 120, "indexer has not synced yet"},
+		{"fresh", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(5)}, 120 * time.Second, 120, ""},
+		{"at the boundary is still ready", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(120)}, 120 * time.Second, 120, ""},
+		{"past the boundary is stale", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(121)}, 120 * time.Second, 120, "indexer stale"},
+		{"lag at the threshold is still ready", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(5), LagLedgers: 120}, 120 * time.Second, 120, ""},
+		{"lag past the threshold", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(5), LagLedgers: 121}, 120 * time.Second, 120, "indexer lagging behind chain tip"},
+		{"zero threshold disables the lag check", store.IndexerStatus{UpdatedAt: &now, StaleSeconds: secs(5), LagLedgers: 1 << 30}, 120 * time.Second, 0, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := readinessReason(c.st, c.maxStale); got != c.want {
+			if got := readinessReason(c.st, c.maxStale, c.maxLag); got != c.want {
 				t.Errorf("readinessReason = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// TestHealthzIsPureLiveness pins that /healthz checks no dependency: with no
+// store at all the process is still alive, even though it is not ready.
+func TestHealthzIsPureLiveness(t *testing.T) {
+	rec := httptest.NewRecorder()
+	New(nil).Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 }
 
@@ -393,9 +611,9 @@ func TestReadyzNilStore(t *testing.T) {
 	}
 }
 
-// TestReadyzReflectsIndexerProgress checks the probe reports not-ready before
-// the indexer has recorded any progress, then ready once it has advanced
-// recently — the distinction a platform health check needs.
+// TestReadyzReflectsIndexerProgress walks the probe through the states a
+// platform health check has to tell apart: never synced, ready, lagging, stale,
+// and database down.
 func TestReadyzReflectsIndexerProgress(t *testing.T) {
 	srv := newTestServer(t)
 	mux := srv.Routes()
@@ -416,7 +634,7 @@ func TestReadyzReflectsIndexerProgress(t *testing.T) {
 	}
 
 	// A recorded poll stamps updated_at = now(), so the probe flips to ready.
-	if err := srv.store.RecordProgress(context.Background(), 105, 105); err != nil {
+	if err := srv.store.(*store.Store).RecordProgress(context.Background(), 105, 105); err != nil {
 		t.Fatalf("record progress: %v", err)
 	}
 	rec = httptest.NewRecorder()
@@ -431,6 +649,49 @@ func TestReadyzReflectsIndexerProgress(t *testing.T) {
 	if post["status"] != "ready" {
 		t.Errorf("status = %v, want \"ready\"", post["status"])
 	}
+
+	expectNotReady := func(want string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if rec.Code != http.StatusServiceUnavailable || body["reason"] != want {
+			t.Errorf("got %d with reason %v, want 503 with %q", rec.Code, body["reason"], want)
+		}
+	}
+
+	// Still polling, but far behind the tip.
+	ctx := context.Background()
+	if err := srv.store.RecordProgress(ctx, 105, 105+defaultReadyMaxLag+1); err != nil {
+		t.Fatalf("record progress: %v", err)
+	}
+	expectNotReady("indexer lagging behind chain tip")
+
+	// Caught up, but the last successful poll was too long ago.
+	if err := srv.store.RecordProgress(ctx, 105+defaultReadyMaxLag+1, 0); err != nil {
+		t.Fatalf("record progress: %v", err)
+	}
+	conn, err := pgx.Connect(ctx, "postgres://tuitio:tuitio@localhost:9882/tuitio?sslmode=disable")
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, `UPDATE indexer_state SET updated_at = now() - interval '10 minutes' WHERE id = 1`); err != nil {
+		t.Fatalf("age updated_at: %v", err)
+	}
+	expectNotReady("indexer stale")
+
+	// Losing the database fails readiness but not liveness.
+	srv.store.Close()
+	expectNotReady("database unavailable")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("healthz with the database down = %d, want 200", rec.Code)
+	}
 }
 
 // TestGrantIDValidation checks malformed ids are rejected before hitting the store.
@@ -444,10 +705,172 @@ func TestGrantIDValidation(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("id %q: expected 400, got %d", id, rec.Code)
 		}
-		var body map[string]string
+		var body problem
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Errorf("id %q: body not json: %v", id, err)
 		}
+		if body.Status != http.StatusBadRequest || body.Detail == "" {
+			t.Errorf("id %q: problem = %+v, want status 400 with detail", id, body)
+		}
+	}
+}
+
+// TestProblemJSONError checks an error response uses the RFC 7807 shape and
+// media type instead of the old {error} object.
+func TestProblemJSONError(t *testing.T) {
+	srv := newTestServer(t)
+	mux := srv.Routes()
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/institutions/UNKNOWN", nil))
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/problem+json" {
+		t.Errorf("content-type = %q, want application/problem+json", ct)
+	}
+	var body problem
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode problem: %v", err)
+	}
+	if body.Type != "about:blank" || body.Title != "Not Found" || body.Status != 404 || body.Detail != "institution not found" {
+		t.Errorf("problem = %+v", body)
+	}
+}
+
+// TestGrantsFilterByBeneficiaryAndToken checks the grants list narrows on the
+// two new filters, alone and combined, without disturbing the older ones.
+func TestGrantsFilterByBeneficiaryAndToken(t *testing.T) {
+	srv := newTestServer(t)
+	mux := srv.Routes()
+
+	cases := []struct {
+		query string
+		want  int
+	}{
+		{"beneficiary=GSTUDENT", 2},
+		{"beneficiary=GNOBODY", 0},
+		{"token=CTOKEN", 2},
+		{"token=COTHER", 0},
+		{"beneficiary=GSTUDENT&token=CTOKEN", 2},
+		{"beneficiary=GSTUDENT&status=disputed", 0},
+	}
+	for _, c := range cases {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants?"+c.query, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, body = %s", c.query, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Items []store.Grant `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: decode: %v", c.query, err)
+		}
+		if len(body.Items) != c.want {
+			t.Errorf("%s: items = %d, want %d", c.query, len(body.Items), c.want)
+		}
+	}
+}
+
+// TestSearchAddressPrefix checks the search endpoint matches institutions and
+// grants by address prefix, rejects an empty query, and treats wildcards as
+// literal characters.
+func TestSearchAddressPrefix(t *testing.T) {
+	srv := newTestServer(t)
+	mux := srv.Routes()
+
+	casePrefix := func(q string) store.SearchResults {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search?q="+q, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("q=%s: status = %d, body = %s", q, rec.Code, rec.Body.String())
+		}
+		var res store.SearchResults
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("q=%s: decode: %v", q, err)
+		}
+		return res
+	}
+
+	if got := casePrefix("GSC"); len(got.Institutions) != 1 || len(got.Grants) != 2 {
+		t.Errorf("q=GSC: institutions = %d grants = %d, want 1 and 2", len(got.Institutions), len(got.Grants))
+	}
+	if got := casePrefix("gst"); len(got.Institutions) != 0 || len(got.Grants) != 2 {
+		t.Errorf("q=gst: institutions = %d grants = %d, want 0 and 2", len(got.Institutions), len(got.Grants))
+	}
+	if got := casePrefix("ZZZ"); len(got.Institutions) != 0 || len(got.Grants) != 0 {
+		t.Errorf("q=ZZZ: got %+v, want empty", got)
+	}
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("missing q: status = %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search?q=G%25", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("wildcard q: status = %d, want 400", rec.Code)
+	}
+}
+
+// TestGrantActivityScoped checks the per-grant activity feed returns only that
+// grant's events and follows pagination, and that unknown grants 404.
+func TestGrantActivityScoped(t *testing.T) {
+	srv := newTestServer(t)
+	ctx := context.Background()
+	for _, ev := range []struct {
+		ledger  int64
+		tx      string
+		grantID int64
+	}{
+		{200, "a1", 0}, {201, "a2", 1}, {202, "a3", 0},
+	} {
+		if _, _, err := srv.store.(*store.Store).RecordActivity(ctx, ev.ledger, "evt-"+ev.tx, ev.tx, "escrow", "grant_created", map[string]any{"GrantID": ev.grantID}, "", time.Time{}); err != nil {
+			t.Fatalf("record activity: %v", err)
+		}
+	}
+
+	mux := srv.Routes()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants/0/activity?limit=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var page struct {
+		Items      []store.Activity `json:"items"`
+		NextCursor string           `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].TxHash != "a3" {
+		t.Fatalf("first page = %+v, want one row a3", page.Items)
+	}
+	if page.NextCursor == "" {
+		t.Fatal("expected a next cursor for the second grant-0 event")
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants/0/activity?cursor="+page.NextCursor, nil))
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode page 2: %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].TxHash != "a1" {
+		t.Errorf("second page = %+v, want one row a1", page.Items)
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants/999/activity", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("unknown grant: status = %d, want 404", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/grants/0/activity?cursor=bad", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("bad cursor: status = %d, want 400", rec.Code)
 	}
 }
 
@@ -484,6 +907,208 @@ func TestUnknownPathStillNotFound(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("unknown path status = %d, want 404", rec.Code)
+	}
+}
+
+// nextSSEFrame reads SSE lines until a data: line and returns the id: line's
+// value (if any) plus the data payload. It fails the test if the stream ends
+// before a data frame arrives (for example when the request context times out).
+func nextSSEFrame(t *testing.T, sc *bufio.Scanner) (id, data string) {
+	t.Helper()
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "id:") {
+			id = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			return id, strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scan SSE stream: %v", err)
+	}
+	t.Fatal("SSE stream closed before a data frame arrived")
+	return "", ""
+}
+
+// TestActivityStreamFiltersByContractAndEvent checks both query filters apply
+// to live delivery and that non-matching events are not sent to the client.
+func TestActivityStreamFiltersByContractAndEvent(t *testing.T) {
+	broker := activity.NewBroker(16)
+	srv := &Server{store: nil, broker: broker}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		ts.URL+"/api/activity/stream?contract=CESCROW&event=TermAttested", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// Neither of these matches both filters; only the third should arrive.
+	broker.Publish(activity.Event{ID: 1, Contract: "CREGISTRY", Event: "TermAttested", Payload: json.RawMessage(`{"marker":"wrong-contract"}`), SeenAt: time.Now()})
+	broker.Publish(activity.Event{ID: 2, Contract: "CESCROW", Event: "GrantCreated", Payload: json.RawMessage(`{"marker":"wrong-event"}`), SeenAt: time.Now()})
+	broker.Publish(activity.Event{ID: 3, Contract: "CESCROW", Event: "TermAttested", Ledger: 33, Payload: json.RawMessage(`{"marker":"match"}`), SeenAt: time.Now()})
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	id, data := nextSSEFrame(t, sc)
+	if id != "3" {
+		t.Errorf("SSE id line = %q, want 3", id)
+	}
+	var ev activity.Event
+	if err := json.Unmarshal([]byte(data), &ev); err != nil {
+		t.Fatalf("decode event: %v", err)
+	}
+	if ev.ID != 3 || ev.Contract != "CESCROW" || ev.Event != "TermAttested" {
+		t.Errorf("received event = %+v, want only matching id 3", ev)
+	}
+}
+
+// TestActivityStreamRejectsInvalidLastEventID checks a malformed resume header
+// is a client error before any stream headers are sent.
+func TestActivityStreamRejectsInvalidLastEventID(t *testing.T) {
+	srv := &Server{store: nil, broker: activity.NewBroker(4)}
+	for _, raw := range []string{"abc", "-1"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/activity/stream", nil)
+		req.Header.Set("Last-Event-ID", raw)
+		rec := httptest.NewRecorder()
+		srv.Routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("Last-Event-ID %q: status = %d, want 400", raw, rec.Code)
+		}
+	}
+}
+
+// TestActivityStreamResumesFromLastEventID seeds stored activity, reconnects
+// with Last-Event-ID and checks every newer event replays in id order before
+// live events resume, with duplicates suppressed.
+func TestActivityStreamResumesFromLastEventID(t *testing.T) {
+	st := newTestStoreOnPort(t, 9884)
+	ctx := context.Background()
+	id1, _, err := st.RecordActivityEvent(ctx, 10, "tx1", "registry", "institution_registered", map[string]any{"n": 1}, "")
+	if err != nil {
+		t.Fatalf("seed 1: %v", err)
+	}
+	id2, _, err := st.RecordActivityEvent(ctx, 11, "tx2", "escrow", "term_attested", map[string]any{"n": 2}, "")
+	if err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+	id3, _, err := st.RecordActivityEvent(ctx, 12, "tx3", "escrow", "grant_created", map[string]any{"n": 3}, "")
+	if err != nil {
+		t.Fatalf("seed 3: %v", err)
+	}
+
+	broker := activity.NewBroker(16)
+	srv := &Server{store: st, broker: broker}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/api/activity/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", strconv.FormatInt(id1, 10))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for _, wantID := range []int64{id2, id3} {
+		id, data := nextSSEFrame(t, sc)
+		if id != strconv.FormatInt(wantID, 10) {
+			t.Fatalf("replayed SSE id = %q, want %d", id, wantID)
+		}
+		var ev activity.Event
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			t.Fatalf("decode replayed event: %v", err)
+		}
+		if ev.ID != wantID {
+			t.Errorf("replayed event id = %d, want %d", ev.ID, wantID)
+		}
+	}
+
+	// A live event after resume must arrive too; a duplicate of an already
+	// replayed id must be suppressed.
+	id4, _, err := st.RecordActivityEvent(ctx, 13, "tx4", "escrow", "term_released", map[string]any{"n": 4}, "")
+	if err != nil {
+		t.Fatalf("seed 4: %v", err)
+	}
+	broker.Publish(activity.Event{ID: id3, Ledger: 12, TxHash: "tx3", Contract: "escrow", Event: "grant_created", Payload: json.RawMessage(`{}`), SeenAt: time.Now()})
+	broker.Publish(activity.Event{ID: id4, Ledger: 13, TxHash: "tx4", Contract: "escrow", Event: "term_released", Payload: json.RawMessage(`{}`), SeenAt: time.Now()})
+
+	id, _ := nextSSEFrame(t, sc)
+	if id != strconv.FormatInt(id4, 10) {
+		t.Fatalf("live SSE id after resume = %q, want %d", id, id4)
+	}
+}
+
+// TestActivityStreamReplayHonoursFilters checks Last-Event-ID replay applies
+// the same contract/event filters as the live stream.
+func TestActivityStreamReplayHonoursFilters(t *testing.T) {
+	st := newTestStoreOnPort(t, 9885)
+	ctx := context.Background()
+	if _, _, err := st.RecordActivityEvent(ctx, 20, "txA", "CREGISTRY", "TermAttested", map[string]any{"n": 1}, ""); err != nil {
+		t.Fatalf("seed 1: %v", err)
+	}
+	if _, _, err := st.RecordActivityEvent(ctx, 21, "txB", "CESCROW", "TermAttested", map[string]any{"n": 2}, ""); err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+	wantID, _, err := st.RecordActivityEvent(ctx, 22, "txC", "CESCROW", "GrantCreated", map[string]any{"n": 3}, "")
+	if err != nil {
+		t.Fatalf("seed 3: %v", err)
+	}
+
+	broker := activity.NewBroker(16)
+	srv := &Server{store: st, broker: broker}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet,
+		ts.URL+"/api/activity/stream?contract=CESCROW&event=GrantCreated", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", "0")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	id, data := nextSSEFrame(t, sc)
+	if id != strconv.FormatInt(wantID, 10) {
+		t.Fatalf("filtered replay id = %q, want %d", id, wantID)
+	}
+	var ev activity.Event
+	if err := json.Unmarshal([]byte(data), &ev); err != nil {
+		t.Fatalf("decode replayed event: %v", err)
+	}
+	if ev.Contract != "CESCROW" || ev.Event != "GrantCreated" || ev.Ledger != 22 {
+		t.Errorf("filtered replay event = %+v, want CESCROW/GrantCreated ledger 22", ev)
 	}
 }
 
@@ -574,6 +1199,14 @@ func TestActivityStreamDeliversEvent(t *testing.T) {
 // and never returned, so the live endpoint hung and sent nothing even though
 // the bare-mux test passed.
 func TestActivityStreamThroughFullChain(t *testing.T) {
+	oldLogger := log.Default()
+	defer log.SetDefault(oldLogger)
+	// The handler logs from the streaming goroutine, so the test reads this
+	// buffer while another goroutine writes it. bytes.Buffer is not safe for
+	// that.
+	logs := &syncBuffer{}
+	log.SetDefault(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
 	broker := activity.NewBroker(16)
 	srv := &Server{store: nil, broker: broker}
 	ts := httptest.NewServer(srv.RoutesWithCORS(nil))
@@ -586,6 +1219,7 @@ func TestActivityStreamThroughFullChain(t *testing.T) {
 	ctx, cancel := context.WithCancel(req.Context())
 	defer cancel()
 	req = req.WithContext(ctx)
+	req.Header.Set("X-Request-Id", "trace-activity-9")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -623,7 +1257,49 @@ func TestActivityStreamThroughFullChain(t *testing.T) {
 	if !strings.Contains(got, "TermAttested") {
 		t.Errorf("event missing TermAttested: %q", got)
 	}
+	if got := resp.Header.Get("X-Request-Id"); got != "trace-activity-9" {
+		t.Errorf("response request id = %q, want trace-activity-9", got)
+	}
+	// The data line is written before the log record, so the log may not be
+	// there yet when the scanner above returns. Wait for it rather than
+	// reading once and calling a timing difference a failure.
+	for _, field := range []string{
+		`"request_id":"trace-activity-9"`,
+		`"tx_hash":"0xdef"`,
+		`"msg":"activity event streamed"`,
+	} {
+		wait := time.After(3 * time.Second)
+		for !bytes.Contains(logs.Bytes(), []byte(field)) {
+			select {
+			case <-wait:
+				t.Errorf("correlated activity log missing %s: %s", field, logs.String())
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
 }
+
+// syncBuffer is a bytes.Buffer safe for a reader and a writer on different
+// goroutines, for tests that assert on logs a handler writes while streaming.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
+
+func (b *syncBuffer) String() string { return string(b.Bytes()) }
 
 // failingWriter is a Flusher-capable ResponseWriter whose writes fail after a
 // set number of successes, standing in for a client that disconnected
