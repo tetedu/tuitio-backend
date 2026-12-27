@@ -17,6 +17,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/tetedu/tuitio-backend/internal/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // PoolConfig holds connection-pool tuning knobs exposed through environment
@@ -162,6 +165,8 @@ func (s *Store) ConnectionPoolStats() (acquired, maximum int32) {
 	return stats.AcquiredConns(), stats.MaxConns()
 }
 
+// migrate applies every schema migration embedded under migrations/ that
+// schema_migrations does not yet record, in version order. See migrate.go.
 func (s *Store) migrate(ctx context.Context) error {
 	_, err := s.currentPool().Exec(ctx, schema+auditSchema)
 	return err

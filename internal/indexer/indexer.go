@@ -14,6 +14,7 @@ import (
 
 	"github.com/tetedu/tuitio-backend/internal/activity"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
+	"github.com/tetedu/tuitio-backend/internal/otel"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
 	"github.com/tetedu/tuitio-backend/internal/webhook"
@@ -199,6 +200,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 				continue
 			}
 			if decoded == nil {
+				metrics.RecordSkippedEvent(ev.ContractID, "unrecognized")
 				continue
 			}
 			applied = append(applied, store.Applied{

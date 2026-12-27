@@ -67,6 +67,7 @@ func NewHandler(s *Server, origins []string, maxAge ...int) http.Handler {
 	handler = s.AuthMiddleware(handler)
 	handler = s.SecurityHeadersMiddleware(handler)
 	handler = s.LoggingMiddleware(handler)
+	handler = s.TracingMiddleware(handler)
 	handler = s.RequestIDMiddleware(handler)
 	return handler
 }
