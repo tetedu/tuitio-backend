@@ -6,7 +6,11 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/tetedu/tuitio-backend/internal/activity"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
@@ -25,6 +29,8 @@ type Indexer struct {
 	contracts   []string
 	poll        time.Duration
 	startLedger uint32
+	batchSize   uint32
+	prevLatest  uint32 // last chain tip seen; used to detect reorgs
 	broker      *activity.Broker
 	webhooks    *webhook.Service
 	// onGap, if set, is invoked right after a skipped-history gap is detected
@@ -34,8 +40,12 @@ type Indexer struct {
 	onGap func(ctx context.Context)
 }
 
-func New(client *rpc.Client, st *store.Store, contracts []string, poll time.Duration, startLedger uint32) *Indexer {
-	return &Indexer{rpc: client, store: st, contracts: contracts, poll: poll, startLedger: startLedger}
+func New(client *rpc.Client, st *store.Store, contracts []string, poll time.Duration, startLedger uint32, batchSize ...int) *Indexer {
+	bs := uint32(100)
+	if len(batchSize) > 0 && batchSize[0] > 0 {
+		bs = uint32(batchSize[0])
+	}
+	return &Indexer{rpc: client, store: st, contracts: contracts, poll: poll, startLedger: startLedger, batchSize: bs}
 }
 
 // SetBroker attaches the live-activity broker. When set, every activity the
@@ -105,6 +115,8 @@ func (ix *Indexer) initCursor(ctx context.Context) {
 }
 
 func (ix *Indexer) pollOnce(ctx context.Context) {
+	ctx, span := telemetry.Tracer("indexer").Start(ctx, "indexer.pollOnce")
+	defer span.End()
 	jumped := false
 	for {
 		cursor, err := ix.store.Cursor(ctx)
@@ -113,7 +125,17 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			return
 		}
 
-		events, latest, err := ix.rpc.Events(ctx, uint32(cursor+1), ix.contracts)
+		events, latest, err := ix.rpc.Events(ctx, uint32(cursor+1), ix.contracts, ix.batchSize)
+		if err == nil && ix.prevLatest > 0 && latest < ix.prevLatest {
+			slog.Default().WarnContext(ctx, "chain reorg detected; tombstoning orphaned activity",
+				"prev_latest", ix.prevLatest, "new_latest", latest)
+			if terr := ix.store.Tombstone(ctx, int64(latest)+1); terr != nil {
+				slog.Default().ErrorContext(ctx, "tombstone orphaned activity", "from_ledger", int64(latest)+1, "error", terr)
+			}
+		}
+		if err == nil {
+			ix.prevLatest = latest
+		}
 		if err != nil {
 			metrics.RecordRPCError()
 			var re *rpc.RangeError
@@ -185,8 +207,15 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			})
 		}
 
+		span.SetAttributes(
+			attribute.Int64("indexer.max_ledger", maxLedger),
+			attribute.Int("indexer.events", len(events)),
+			attribute.Int("indexer.applied", len(applied)),
+		)
 		if err := ix.store.Apply(ctx, applied, maxLedger); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer apply events", "ledger", maxLedger, "count", len(applied), "error", err)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			return
 		}
 		for _, a := range applied {
@@ -203,7 +232,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 		ix.recordActivity(ctx, events)
 		ix.dispatchWebhooks(ctx, events)
 
-		if len(events) < 100 {
+		if uint32(len(events)) < ix.batchSize {
 			return // caught up
 		}
 		// Full page: keep paging from past the highest ledger seen.

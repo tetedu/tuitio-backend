@@ -285,6 +285,8 @@ func (s *Server) rootRoutes() []route {
 		{"GET", "/healthz/rpc", s.healthRPC},
 		{"GET", "/readyz", s.ready},
 		{"GET", "/openapi.json", s.openapi},
+		{"GET", "/rpchealthz", s.rpcHealth},
+		{"POST", "/admin/reconcile/grants/{id}", s.reconcileGrant},
 	}
 }
 
@@ -1304,6 +1306,22 @@ func (s *Server) indexer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// rpcHealth probes the Soroban RPC node and reports its current chain tip. It
+// is distinct from /healthz (which checks the database) so an operator can
+// tell whether a service-unavailable is on the database or the RPC side.
+func (s *Server) rpcHealth(w http.ResponseWriter, r *http.Request) {
+	if s.rpcClient == nil {
+		writeError(w, http.StatusServiceUnavailable, "rpc client not configured")
+		return
+	}
+	ledger, err := s.rpcClient.LatestLedger(r.Context())
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "rpc unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "latest_ledger": ledger})
 }
 
 // ----- helpers ---------------------------------------------------------------

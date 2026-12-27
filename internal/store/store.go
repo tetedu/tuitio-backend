@@ -1295,6 +1295,17 @@ func (s *Store) DueTerms(ctx context.Context, now int64, limit int) ([]DueTerm, 
 	return out, rows.Err()
 }
 
+// Tombstone marks activity rows at or above fromLedger as invalidated by a
+// chain reorg. Tombstoned rows are hidden from the Activity query but kept for
+// audit purposes. It is safe to call with fromLedger beyond the highest
+// recorded ledger; that is a no-op.
+func (s *Store) Tombstone(ctx context.Context, fromLedger int64) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE activity SET tombstoned = TRUE WHERE ledger >= $1 AND NOT tombstoned`,
+		fromLedger)
+	return err
+}
+
 func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 	if limit < 1 || limit > 200 {
 		limit = 50

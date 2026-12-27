@@ -29,15 +29,24 @@ import (
 func main() {
 	log.SetDefault(log.New(os.Getenv("LOG_FORMAT")))
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	shutdownTracing, err := telemetry.Setup(ctx, "0.0.1")
+	if err != nil {
+		slog.Default().Error("telemetry setup failed", "error", err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = shutdownTracing(context.Background())
+	}()
+
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Default().Error("config load failed", "error", err)
 		os.Exit(1)
 	}
 	log.LogConfig(context.Background(), cfg)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	st, err := store.ConnectWithRetry(ctx, cfg.DatabaseURL,
 		time.Duration(cfg.DBConnectMaxWaitSeconds)*time.Second,
@@ -68,6 +77,7 @@ func main() {
 		[]string{cfg.RegistryContract, cfg.EscrowContract},
 		time.Duration(cfg.PollSeconds)*time.Second,
 		cfg.StartLedger,
+		cfg.BatchSize,
 	)
 
 	// Live-activity broker: the indexer publishes each recorded activity and the
