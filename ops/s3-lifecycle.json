@@ -1,0 +1,14 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-tuitio-postgres-backups-after-30-days",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "tuitio/postgres/"
+      },
+      "Expiration": {
+        "Days": 30
+      }
+    }
+  ]
+}

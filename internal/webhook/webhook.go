@@ -60,11 +60,11 @@ func ValidEvent(e string) bool {
 
 // Headers sent with every delivery. Subscribers verify X-Tuitio-Signature
 // against the raw request body and X-Tuitio-Timestamp.
+// HeaderTimestamp and HeaderSignature are declared in sign.go, which owns the
+// signing scheme.
 const (
-	HeaderEvent     = "X-Tuitio-Event"
-	HeaderDelivery  = "X-Tuitio-Delivery"
-	HeaderTimestamp = "X-Tuitio-Timestamp"
-	HeaderSignature = "X-Tuitio-Signature"
+	HeaderEvent    = "X-Tuitio-Event"
+	HeaderDelivery = "X-Tuitio-Delivery"
 )
 
 // Default delivery settings.

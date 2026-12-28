@@ -61,6 +61,14 @@ var (
 		return time.Since(lastSuccessfulPoll).Seconds()
 	})
 
+	skippedEvents = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "tuitio_indexer_skipped_events_total",
+		Help: "Events the indexer could not recognise, by contract and reason.",
+	}, []string{"contract", "reason"})
+	unusedIndexCandidates = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "tuitio_postgres_unused_index_candidates",
+		Help: "Number of non-constraint indexes with no recorded scans since PostgreSQL statistics were reset.",
+	})
 	httpInFlight = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "tuitio_http_requests_in_flight",
 		Help: "Number of API requests currently being handled.",
@@ -153,6 +161,8 @@ func init() {
 		indexerLastProgress,
 		indexerLastSuccessfulPollUnix,
 		indexerSecondsSinceLastSuccessfulPoll,
+		skippedEvents,
+		unusedIndexCandidates,
 		httpInFlight,
 		httpRequestsTotal,
 		httpRequestDuration,
@@ -255,6 +265,10 @@ func RecordSuccessfulPoll() {
 }
 
 // RecordEventApplied increments the events-applied counter for eventType.
+func RecordSkippedEvent(contract, reason string) {
+	skippedEvents.WithLabelValues(contract, reason).Inc()
+}
+
 func RecordEventApplied(eventType string) {
 	eventsAppliedTotal.WithLabelValues(eventType).Inc()
 	eventsAppliedByType.WithLabelValues(eventType).Inc()
@@ -294,6 +308,11 @@ func RecordRetentionGapsRecovered(n int) {
 	for i := 0; i < n; i++ {
 		RecordRetentionGapRecovered()
 	}
+}
+
+// SetUnusedIndexCandidates records the number of indexes that warrant review.
+func SetUnusedIndexCandidates(count int) {
+	unusedIndexCandidates.Set(float64(count))
 }
 
 // Handler returns the Prometheus scrape endpoint handler bound to Registry.

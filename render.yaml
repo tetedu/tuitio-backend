@@ -6,6 +6,7 @@ services:
     region: oregon
     healthCheckPath: /healthz
     domains: []
+    healthCheckPath: /readyz
     envVars:
       - key: DATABASE_URL
         fromDatabase:
@@ -45,6 +46,8 @@ services:
         value: 0.0.0.0
       - key: PORT
         value: "8080"
+      - key: DB_WRITE_BATCH_SIZE
+        value: "100"
 
   - type: web
     name: tuitio-canary-proxy

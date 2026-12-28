@@ -17,9 +17,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/tetedu/tuitio-backend/internal/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 )
 
 // PoolConfig holds connection-pool tuning knobs exposed through environment
@@ -30,7 +27,10 @@ type PoolConfig struct {
 	MinIdleConns        int32
 	MaxConnLifetimeSecs int
 	MaxConnIdleTimeSecs int
+	WriteBatchSize      int
 }
+
+const defaultWriteBatchSize = 100
 
 type Store struct {
 	pool     *pgxpool.Pool
@@ -40,6 +40,8 @@ type Store struct {
 	statsMu     sync.Mutex
 	statsCached Stats
 	statsAt     time.Time
+
+	writeBatchSize int
 }
 
 func (s *Store) currentPool() *pgxpool.Pool {
@@ -64,6 +66,9 @@ func (s *Store) ReloadDatabaseURL(ctx context.Context, databaseURL string, opts 
 		if opts[0].MaxConnLifetimeSecs > 0 {
 			cfg.MaxConnLifetime = time.Duration(opts[0].MaxConnLifetimeSecs) * time.Second
 		}
+		if opts[0].WriteBatchSize > 0 {
+			s.writeBatchSize = opts[0].WriteBatchSize
+		}
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -84,12 +89,20 @@ func (s *Store) ReloadDatabaseURL(ctx context.Context, databaseURL string, opts 
 	return nil
 }
 
+// writeBatchSize picks the configured multi-row insert size, or the default.
+func writeBatchSize(opts ...PoolConfig) int {
+	if len(opts) > 0 && opts[0].WriteBatchSize > 0 {
+		return opts[0].WriteBatchSize
+	}
+	return defaultWriteBatchSize
+}
+
 func Connect(ctx context.Context, databaseURL string, opts ...PoolConfig) (*Store, error) {
 	pool, err := newPool(ctx, databaseURL, opts...)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{pool: pool}
+	s := &Store{pool: pool, writeBatchSize: writeBatchSize(opts...)}
 	if err := s.migrate(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -675,18 +688,157 @@ func (s *Store) Apply(ctx context.Context, events []Applied, cursor int64) error
 	// the happy path is intentionally ignored.
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var writes []Applied
 	for _, e := range events {
-		if err := applyOne(ctx, tx, e); err != nil {
-			return fmt.Errorf("apply %s ledger %d: %w", e.Event, e.Ledger, err)
+		flattenApplied(e, &writes)
+	}
+	for i := 0; i < len(writes); {
+		if isBatchable(writes[i].Decoded) {
+			end := i + 1
+			for end < len(writes) && end-i < s.writeBatchSize && sameBatchType(writes[end].Decoded, writes[i].Decoded) {
+				duplicate := false
+				for previous := i; previous < end; previous++ {
+					if sameBatchKey(writes[previous].Decoded, writes[end].Decoded) {
+						duplicate = true
+						break
+					}
+				}
+				if duplicate {
+					break
+				}
+				end++
+			}
+			if err := applyBatch(ctx, tx, writes[i:end]); err != nil {
+				return fmt.Errorf("apply %s ledger %d: %w", writes[i].Event, writes[i].Ledger, err)
+			}
+			i = end
+			continue
 		}
-		if err := enqueueNotifications(ctx, tx, e); err != nil {
-			return fmt.Errorf("queue notifications %s ledger %d: %w", e.Event, e.Ledger, err)
+		if err := applyOne(ctx, tx, writes[i]); err != nil {
+			return fmt.Errorf("apply %s ledger %d: %w", writes[i].Event, writes[i].Ledger, err)
 		}
+		i++
 	}
 	if _, err := tx.Exec(ctx, `UPDATE indexer_state SET cursor_ledger = $1 WHERE id = 1`, cursor); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func flattenApplied(e Applied, writes *[]Applied) {
+	if c, ok := e.Decoded.(Composite); ok {
+		for _, w := range c.Writes {
+			flattenApplied(Applied{
+				Event: e.Event, Ledger: e.Ledger, TxHash: e.TxHash, Contract: e.Contract, Decoded: w,
+			}, writes)
+		}
+		return
+	}
+	*writes = append(*writes, e)
+}
+
+func isBatchable(decoded any) bool {
+	switch decoded.(type) {
+	case UpsertInstitution, UpsertGrant, UpsertTerm:
+		return true
+	default:
+		return false
+	}
+}
+
+func sameBatchKey(a, b any) bool {
+	switch x := a.(type) {
+	case UpsertInstitution:
+		y, ok := b.(UpsertInstitution)
+		return ok && x.Address == y.Address
+	case UpsertGrant:
+		y, ok := b.(UpsertGrant)
+		return ok && x.GrantID == y.GrantID
+	case UpsertTerm:
+		y, ok := b.(UpsertTerm)
+		return ok && x.GrantID == y.GrantID && x.TermIndex == y.TermIndex
+	default:
+		return false
+	}
+}
+
+func sameBatchType(a, b any) bool {
+	switch a.(type) {
+	case UpsertInstitution:
+		_, ok := b.(UpsertInstitution)
+		return ok
+	case UpsertGrant:
+		_, ok := b.(UpsertGrant)
+		return ok
+	case UpsertTerm:
+		_, ok := b.(UpsertTerm)
+		return ok
+	default:
+		return false
+	}
+}
+
+func applyBatch(ctx context.Context, tx pgx.Tx, writes []Applied) error {
+	if len(writes) == 1 {
+		return applyOne(ctx, tx, writes[0])
+	}
+	var query strings.Builder
+	var args []any
+	switch first := writes[0].Decoded.(type) {
+	case UpsertInstitution:
+		query.WriteString(`INSERT INTO institutions (address, payout, name, country, status, registered_at) VALUES `)
+		for _, w := range writes {
+			d := w.Decoded.(UpsertInstitution)
+			query.WriteString(valuePlaceholders(len(args), 6))
+			args = append(args, d.Address, d.Payout, d.Name, d.Country, d.Status, d.RegisteredAt)
+			if len(args)/6 < len(writes) {
+				query.WriteString(", ")
+			}
+		}
+		query.WriteString(` ON CONFLICT (address) DO NOTHING`)
+	case UpsertGrant:
+		query.WriteString(`INSERT INTO grants (grant_id, sponsor, beneficiary, institution, token, term_amount, terms_total, next_term, status, created_at) VALUES `)
+		for _, w := range writes {
+			d := w.Decoded.(UpsertGrant)
+			query.WriteString(valuePlaceholders(len(args), 10))
+			args = append(args, d.GrantID, d.Sponsor, d.Beneficiary, d.Institution, d.Token, d.TermAmount, d.TermsTotal, 0, "active", d.CreatedAt)
+			if len(args)/10 < len(writes) {
+				query.WriteString(", ")
+			}
+		}
+		query.WriteString(` ON CONFLICT (grant_id) DO NOTHING`)
+	case UpsertTerm:
+		query.WriteString(`INSERT INTO terms (grant_id, term_index, status, attested_at, release_after) VALUES `)
+		for _, w := range writes {
+			d := w.Decoded.(UpsertTerm)
+			query.WriteString(valuePlaceholders(len(args), 5))
+			args = append(args, d.GrantID, d.TermIndex, d.Status, d.AttestedAt, d.ReleaseAfter)
+			if len(args)/5 < len(writes) {
+				query.WriteString(", ")
+			}
+		}
+		query.WriteString(` ON CONFLICT (grant_id, term_index) DO UPDATE
+			SET status = EXCLUDED.status,
+			    attested_at = GREATEST(terms.attested_at, EXCLUDED.attested_at),
+			    release_after = GREATEST(terms.release_after, EXCLUDED.release_after)`)
+	default:
+		return fmt.Errorf("unsupported batch type %T", first)
+	}
+	_, err := tx.Exec(ctx, query.String(), args...)
+	return err
+}
+
+func valuePlaceholders(offset, count int) string {
+	var values strings.Builder
+	values.WriteByte('(')
+	for i := 1; i <= count; i++ {
+		if i > 1 {
+			values.WriteString(", ")
+		}
+		fmt.Fprintf(&values, "$%d", offset+i)
+	}
+	values.WriteByte(')')
+	return values.String()
 }
 
 // Applied is a decoded event plus its chain position.
@@ -981,6 +1133,66 @@ func (s *Store) RecordDeadLetter(ctx context.Context, ledger int64, txHash, cont
 		VALUES ($1, $2, $3, $4, $5)`,
 		ledger, txHash, contract, payload, decodeErr)
 	return err
+}
+
+// ActivityInput is one decoded chain event to persist in the audit feed.
+type ActivityInput struct {
+	Ledger   int64
+	TxHash   string
+	Contract string
+	Event    string
+	Payload  any
+	EventXDR string
+}
+
+// RecordActivities stores events in multi-row inserts. The optional event XDR
+// preserves the raw envelope so any decoding can be re-derived and audited.
+func (s *Store) RecordActivities(ctx context.Context, events []ActivityInput) error {
+	type row struct {
+		key      string
+		ledger   int64
+		txHash   string
+		contract string
+		event    string
+		payload  []byte
+		eventXDR *string
+	}
+	rows := make([]row, 0, len(events))
+	for _, e := range events {
+		raw, err := json.Marshal(e.Payload)
+		if err != nil {
+			return err
+		}
+		key := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%s|%s", e.Ledger, e.TxHash, e.Contract, e.Event, raw)))
+		var eventXDR *string
+		if e.EventXDR != "" {
+			eventXDR = &e.EventXDR
+		}
+		rows = append(rows, row{
+			key: hex.EncodeToString(key[:]), ledger: e.Ledger, txHash: e.TxHash,
+			contract: e.Contract, event: e.Event, payload: raw, eventXDR: eventXDR,
+		})
+	}
+
+	for start := 0; start < len(rows); start += s.writeBatchSize {
+		end := min(start+s.writeBatchSize, len(rows))
+		batch := rows[start:end]
+		var query strings.Builder
+		query.WriteString(`INSERT INTO activity (event_key, ledger, tx_hash, contract, event, payload, event_xdr) VALUES `)
+		args := make([]any, 0, len(batch)*7)
+		for i, r := range batch {
+			if i > 0 {
+				query.WriteString(", ")
+			}
+			query.WriteString(valuePlaceholders(len(args), 7))
+			args = append(args, r.key, r.ledger, r.txHash, r.contract, r.event, r.payload, r.eventXDR)
+		}
+		query.WriteString(` ON CONFLICT (event_key) DO NOTHING`)
+		if _, err := s.pool.Exec(ctx, query.String(), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DeadLetterCount returns how many events have ever failed to decode, for

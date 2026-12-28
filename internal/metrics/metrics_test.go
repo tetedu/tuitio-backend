@@ -171,6 +171,11 @@ func TestRecordDatabasePoolStats(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("expected %q, got:\n%s", want, body)
 		}
+func TestSetUnusedIndexCandidates(t *testing.T) {
+	SetUnusedIndexCandidates(3)
+	body := scrape(t, mustServer(t))
+	if !strings.Contains(body, "tuitio_postgres_unused_index_candidates 3") {
+		t.Errorf("expected 3 unused index candidates, got:\n%s", body)
 	}
 }
 

@@ -32,6 +32,7 @@ const defaultReadyMaxStale = 120 * time.Second
 // unreachable or slow RPC endpoint without an httptest server.
 type rpcPinger interface {
 	Ping(ctx context.Context) error
+	LatestLedger(ctx context.Context) (uint32, error)
 }
 
 // rpcPingTimeout bounds how long GET /healthz/rpc waits on the RPC endpoint,
@@ -53,14 +54,6 @@ const defaultStatsCacheTTL = 2 * time.Second
 const defaultDBMinAvailableConns int32 = 1
 
 type Server struct {
-	store               *store.Store
-	broker              *activity.Broker
-	readyMaxStale       time.Duration
-	readyMinDBAvailable int32
-	statsCacheTTL       time.Duration
-	responseCache       *responseCache
-	apiCacheTTL         time.Duration
-	cacheRouteTTLs      map[string]time.Duration
 	store          apiStore
 	broker         *activity.Broker
 	auth           *authConfig
@@ -71,6 +64,11 @@ type Server struct {
 	grantReader    grantStateReader
 	reload         func() error
 	rpc            rpcPinger
+
+	readyMinDBAvailable int32
+	responseCache       *responseCache
+	apiCacheTTL         time.Duration
+	cacheRouteTTLs      map[string]time.Duration
 
 	// accessLogSampleRate controls LoggingMiddleware's sampling of successful
 	// requests; see WithAccessLogSampleRate. 0 behaves as 1 (log everything).
@@ -113,6 +111,8 @@ type grantStateReader interface {
 }
 
 type apiStore interface {
+	PoolStats() store.DBPoolStats
+	InvalidateStatsCache()
 	InstitutionsPage(context.Context, string, int) ([]store.Institution, string, error)
 	Institution(context.Context, string) (store.Institution, error)
 	InstitutionStats(context.Context, string) (store.InstitutionStats, error)
@@ -159,28 +159,15 @@ type apiStore interface {
 // the store's api_keys table, or a JWT once WithAuth sets a JWKS endpoint. Use
 // WithoutAuth only for a deliberately public server.
 func New(st *store.Store) *Server {
-	return &Server{
-		store: st, readyMaxStale: defaultReadyMaxStale, readyMinDBAvailable: defaultDBMinAvailableConns,
-		statsCacheTTL: defaultStatsCacheTTL,
-		responseCache: newResponseCache(), apiCacheTTL: defaultResponseTTL,
-	}
-}
-
-// WithResponseCache configures in-memory response caching. Route overrides
-// accept exact paths or trailing-asterisk prefixes; a zero TTL bypasses cache.
-func (s *Server) WithResponseCache(defaultTTL time.Duration, routeTTLs map[string]time.Duration) *Server {
-	if defaultTTL >= 0 {
-		s.apiCacheTTL = defaultTTL
-	}
-	s.cacheRouteTTLs = make(map[string]time.Duration, len(routeTTLs))
-	for route, ttl := range routeTTLs {
-		s.cacheRouteTTLs[route] = ttl
 	var s *Server
 	if st == nil {
 		s = newServer(nil)
 	} else {
 		s = newServer(st)
 	}
+	s.readyMinDBAvailable = defaultDBMinAvailableConns
+	s.responseCache = newResponseCache()
+	s.apiCacheTTL = defaultResponseTTL
 	cfg := AuthConfig{}
 	if st != nil {
 		cfg.APIKeys = st
@@ -220,6 +207,27 @@ func (s *Server) WithAccessLogSampleRate(rate float64) *Server {
 	return s
 }
 
+// WithResponseCache configures in-memory response caching. Route overrides
+// accept exact paths or trailing-asterisk prefixes; a zero TTL bypasses cache.
+func (s *Server) WithResponseCache(defaultTTL time.Duration, routeTTLs map[string]time.Duration) *Server {
+	if defaultTTL >= 0 {
+		s.apiCacheTTL = defaultTTL
+	}
+	s.cacheRouteTTLs = make(map[string]time.Duration, len(routeTTLs))
+	for route, ttl := range routeTTLs {
+		s.cacheRouteTTLs[route] = ttl
+	}
+	return s
+}
+
+// SetRPCClient attaches the Soroban RPC client that backs GET /healthz/rpc.
+// Without it the endpoint reports 503, matching how GET /healthz reports 503
+// without a store.
+func (s *Server) SetRPCClient(c rpcPinger) *Server {
+	s.rpc = c
+	return s
+}
+
 // CacheInvalidator returns the callback used by the indexer to evict response
 // entries when it commits changes to the corresponding read-model resources.
 func (s *Server) CacheInvalidator() func(...string) {
@@ -235,12 +243,6 @@ func (s *Server) CacheInvalidator() func(...string) {
 			}
 		}
 	}
-// SetRPCClient attaches the Soroban RPC client that backs GET /healthz/rpc.
-// Without it the endpoint reports 503, matching how GET /healthz reports 503
-// without a store.
-func (s *Server) SetRPCClient(c rpcPinger) *Server {
-	s.rpc = c
-	return s
 }
 
 // WithStatsCacheTTL sets how long GET /api/stats may serve a cached aggregate
@@ -259,11 +261,6 @@ func (s *Server) WithReadinessMaxStale(d time.Duration) *Server {
 	return s
 }
 
-// WithDBPoolReadiness sets the minimum spare primary connections needed to
-// report ready. A zero threshold disables the pool-capacity check.
-func (s *Server) WithDBPoolReadiness(minAvailable int32) *Server {
-	if minAvailable >= 0 {
-		s.readyMinDBAvailable = minAvailable
 // WithReadinessMaxLag sets how many ledgers the indexer may trail the chain tip
 // and still report ready at GET /readyz. A non-positive value disables the lag
 // check, leaving staleness as the only freshness signal.
@@ -278,6 +275,15 @@ func (s *Server) WithReadinessMaxLag(ledgers int64) *Server {
 func (s *Server) WithRequestTimeout(d time.Duration) *Server {
 	if d > 0 {
 		s.requestTimeout = d
+	}
+	return s
+}
+
+// WithDBPoolReadiness sets the minimum spare primary connections needed to
+// report ready. A zero threshold disables the pool-capacity check.
+func (s *Server) WithDBPoolReadiness(minAvailable int32) *Server {
+	if minAvailable >= 0 {
+		s.readyMinDBAvailable = minAvailable
 	}
 	return s
 }
@@ -435,8 +441,6 @@ func (s *Server) routesMux() *http.ServeMux {
 		s.recordDBPoolMetrics()
 		metrics.Handler().ServeHTTP(w, r)
 	})
-	for _, r := range s.routes() {
-	mux.Handle("GET /metrics", metrics.Handler())
 	for _, r := range s.rootRoutes() {
 		mux.HandleFunc(r.method+" "+r.pattern, r.handler)
 	}
@@ -574,8 +578,6 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		"db_pool_empty_acquires":        pools.Primary.EmptyAcquireCount,
 		"db_pool_min_available":         s.readyMinDBAvailable,
 	}
-	if reason := readinessReason(st, s.readyMaxStale); reason != "" {
-	body := map[string]any{"lag_ledgers": st.LagLedgers, "stale_seconds": st.StaleSeconds}
 	if reason := readinessReason(st, s.readyMaxStale, s.readyMaxLag); reason != "" {
 		body["status"] = "not ready"
 		body["reason"] = reason
@@ -1398,15 +1400,28 @@ func (s *Server) indexer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+// reconcileGrant asks the indexer for an out-of-band reconciliation pass.
+func (s *Server) reconcileGrant(w http.ResponseWriter, r *http.Request) {
+	if s.triggerReconcile == nil {
+		writeError(w, http.StatusServiceUnavailable, "reconciliation not configured")
+		return
+	}
+	if !s.triggerReconcile() {
+		writeError(w, http.StatusServiceUnavailable, "reconciliation already running")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "scheduled"})
+}
+
 // rpcHealth probes the Soroban RPC node and reports its current chain tip. It
 // is distinct from /healthz (which checks the database) so an operator can
 // tell whether a service-unavailable is on the database or the RPC side.
 func (s *Server) rpcHealth(w http.ResponseWriter, r *http.Request) {
-	if s.rpcClient == nil {
+	if s.rpc == nil {
 		writeError(w, http.StatusServiceUnavailable, "rpc client not configured")
 		return
 	}
-	ledger, err := s.rpcClient.LatestLedger(r.Context())
+	ledger, err := s.rpc.LatestLedger(r.Context())
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "rpc unavailable")
 		return

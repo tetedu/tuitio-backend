@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"os"
-	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -14,9 +13,9 @@ import (
 
 	"github.com/tetedu/tuitio-backend/internal/activity"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
-	"github.com/tetedu/tuitio-backend/internal/otel"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/telemetry"
 	"github.com/tetedu/tuitio-backend/internal/webhook"
 )
 
@@ -30,17 +29,11 @@ type Indexer struct {
 	contracts       []string
 	poll            time.Duration
 	startLedger     uint32
+	batchSize       uint32
+	prevLatest      uint32 // last chain tip seen; used to detect reorgs
 	broker          *activity.Broker
+	webhooks        *webhook.Service
 	invalidateCache func(...string)
-	rpc         *rpc.Client
-	store       *store.Store
-	contracts   []string
-	poll        time.Duration
-	startLedger uint32
-	batchSize   uint32
-	prevLatest  uint32 // last chain tip seen; used to detect reorgs
-	broker      *activity.Broker
-	webhooks    *webhook.Service
 	// onGap, if set, is invoked right after a skipped-history gap is detected
 	// and recorded. It is the natural trigger for a reconciliation pass. The
 	// indexer never blocks on it: handlers should return quickly (e.g. fire a
@@ -62,14 +55,16 @@ func (ix *Indexer) SetBroker(b *activity.Broker) {
 	ix.broker = b
 }
 
-// SetCacheInvalidator attaches the API's response-cache invalidator. It is
-// called after indexed read-model data is committed.
-func (ix *Indexer) SetCacheInvalidator(invalidate func(...string)) {
-	ix.invalidateCache = invalidate
 // SetWebhookService attaches the webhook dispatcher. When set, every grant
 // state change applied by the indexer is queued for webhook delivery.
 func (ix *Indexer) SetWebhookService(s *webhook.Service) {
 	ix.webhooks = s
+}
+
+// SetCacheInvalidator attaches the API's response-cache invalidator. It is
+// called after indexed read-model data is committed.
+func (ix *Indexer) SetCacheInvalidator(invalidate func(...string)) {
+	ix.invalidateCache = invalidate
 }
 
 // SetGapHandler registers a callback invoked when the indexer has to skip
@@ -233,6 +228,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 		}
 		if ix.invalidateCache != nil {
 			ix.invalidateCache(resourcesForApplied(applied)...)
+		}
 		for _, a := range applied {
 			metrics.RecordEventApplied(a.Event)
 		}
@@ -464,10 +460,6 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
 		}
-		if ix.invalidateCache != nil {
-			ix.invalidateCache("activity")
-		}
-		if ix.broker != nil {
 		slog.Default().DebugContext(ctx, "indexer event recorded",
 			"ledger", ev.Ledger,
 			"tx_hash", ev.TxHash,
@@ -477,6 +469,9 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		// Only a row this call created is news. Re-indexing a ledger rewrites
 		// the same rows, and republishing them would show a connected client
 		// the same event twice.
+		if ix.invalidateCache != nil {
+			ix.invalidateCache("activity")
+		}
 		if ix.broker != nil && inserted {
 			if raw, mErr := json.Marshal(decoded); mErr == nil {
 				ix.broker.Publish(activity.Event{

@@ -45,6 +45,8 @@ type Config struct {
 	AuthJWKSURL              string // RS256 JWKS endpoint; empty disables JWT
 	AuthIssuer               string // optional expected iss claim
 	AuthAudience             string // optional expected aud claim
+	DBWriteBatchSize         int
+	BatchSize                int // ledgers requested per getEvents page
 }
 
 // Load reads configuration and fails fast on anything missing or malformed.
@@ -228,6 +230,18 @@ func Load() (Config, error) {
 	if c.AuthJWKSURL != "" && !strings.HasPrefix(c.AuthJWKSURL, "https://") && !strings.HasPrefix(c.AuthJWKSURL, "http://") {
 		return c, fmt.Errorf("AUTH_JWKS_URL must be an http(s) URL")
 	}
+	eventBatch, err := strconv.Atoi(getenv("BATCH_SIZE", "100"))
+	if err != nil || eventBatch < 1 {
+		return c, fmt.Errorf("BATCH_SIZE must be a positive integer")
+	}
+	c.BatchSize = eventBatch
+
+	dbBatchSize, err := strconv.Atoi(getenv("DB_WRITE_BATCH_SIZE", "100"))
+	if err != nil || dbBatchSize < 1 || dbBatchSize > 5000 {
+		return c, fmt.Errorf("DB_WRITE_BATCH_SIZE must be an integer between 1 and 5000")
+	}
+	c.DBWriteBatchSize = dbBatchSize
+
 	return c, nil
 }
 

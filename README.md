@@ -133,6 +133,10 @@ indexes, and logical relationships.
 
 See [CHANGELOG.md](CHANGELOG.md) for API versions, compatibility notes, and
 migration guidance.
+| `GET /metrics` | Prometheus metrics (indexer lag, unused-index candidates, event/RPC counters, request-duration histogram) |
+
+See [PostgreSQL index usage monitoring](docs/index-usage.md) for interpreting
+the unused-index metric.
 
 ### List pagination
 
@@ -449,6 +453,8 @@ Outgoing webhook payloads are signed with HMAC-SHA256, incoming signed
 requests can be verified with middleware, and two secrets stay active during a
 rotation overlap window. See [docs/webhooks.md](docs/webhooks.md) for the
 headers, canonical message format, rotation procedure and receiver examples.
+fast), `DB_WRITE_BATCH_SIZE` (maximum event rows per multi-row insert, default
+100, range 1-5000).
 
 ## Deployment
 
@@ -525,6 +531,11 @@ CloudWatch query examples are documented in [Logging](docs/logging.md).
 
 For the one-click Render rollback workflow, required GitHub settings, and
 dashboard rollback steps, see [Deployment rollback](docs/rollback.md).
+string. Render checks `/readyz` before routing traffic to a deployment; the
+probe requires a reachable database and a recently progressing indexer, unlike
+the process/database-only `/healthz` liveness probe. See the
+[blue-green deployment guide](docs/blue-green-deployments.md) for the rollout
+and migration compatibility requirements.
 
 The demo runs on Render's free tier, which spins the service down after about
 15 minutes of inactivity, so the first request afterwards pays a cold start. A
@@ -541,7 +552,8 @@ Render deletes a **free** Postgres 30 days after it is created. When that
 happens the service cannot resolve the database host and crash-loops on boot
 with `hostname resolving error: lookup dpg-… no such host`. (The connect-retry
 above only rides out a database that is *waking*; it cannot conjure a deleted
-one.) To recover:
+one.) Automated S3 backups and the restore procedure are covered in the
+[database backup guide](docs/database-backups.md). To recover:
 
 - **Blueprint re-sync (recommended).** Render Dashboard → Blueprints → the
   Tuitio blueprint → Sync. Because [render.yaml](render.yaml) declares both the

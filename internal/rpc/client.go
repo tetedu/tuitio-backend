@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tetedu/tuitio-backend/internal/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 

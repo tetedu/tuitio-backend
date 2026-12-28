@@ -19,10 +19,10 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/log"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/notify"
-	"github.com/tetedu/tuitio-backend/internal/otel"
 	"github.com/tetedu/tuitio-backend/internal/reconcile"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/telemetry"
 	"github.com/tetedu/tuitio-backend/internal/tlsutil"
 	"github.com/tetedu/tuitio-backend/internal/webhook"
 )
@@ -49,17 +49,14 @@ func main() {
 	}
 	log.LogConfig(context.Background(), cfg)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	st, err := store.ConnectWithReadReplicaRetry(ctx, cfg.DatabaseURL, cfg.ReadDatabaseURL,
-	st, err := store.ConnectWithRetry(ctx, cfg.DatabaseURL,
 		time.Duration(cfg.DBConnectMaxWaitSeconds)*time.Second,
 		store.PoolConfig{
 			MaxConns:            cfg.DBMaxConns,
 			MinIdleConns:        cfg.DBMinIdleConns,
 			MaxConnLifetimeSecs: cfg.DBMaxConnLifetimeSeconds,
 			MaxConnIdleTimeSecs: cfg.DBMaxConnIdleTimeSeconds,
+			WriteBatchSize:      cfg.DBWriteBatchSize,
 		})
 	if err != nil {
 		slog.Default().Error("store connect failed", "error", err)
@@ -92,11 +89,6 @@ func main() {
 	// client stall never backs up the indexer.
 	broker := activity.NewBroker(256)
 	ix.SetBroker(broker)
-	apiServer := api.New(st).WithResponseCache(cfg.APICacheTTL, cfg.APICacheRouteTTLs).
-		SetActivityBroker(broker).
-		WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds) * time.Second).
-		WithDBPoolReadiness(cfg.DBReadyMinAvailableConns)
-	ix.SetCacheInvalidator(apiServer.CacheInvalidator())
 	// Webhook dispatcher: queues signed deliveries for grant state changes and
 	// retries failures with exponential backoff.
 	webhooks := webhook.New(st, webhook.Options{
@@ -184,13 +176,17 @@ func main() {
 	}
 	go webhooks.Run(ctx)
 
+	go monitorIndexUsage(ctx, st)
+
 	// Deliver queued subscription notifications to webhook subscribers. SSE
 	// notifications are delivered by GET /api/subscriptions/stream.
 	go notify.NewDispatcher(st).Run(ctx)
 
-	apiServer := api.New(st).
+	apiServer := api.New(st).WithResponseCache(cfg.APICacheTTL, cfg.APICacheRouteTTLs).
 		SetActivityBroker(broker).
-		WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds) * time.Second)
+		WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds) * time.Second).
+		WithDBPoolReadiness(cfg.DBReadyMinAvailableConns)
+	ix.SetCacheInvalidator(apiServer.CacheInvalidator())
 	if cfg.AuthEnabled {
 		apiServer = apiServer.WithAuth(api.AuthConfig{
 			JWKSURL:  cfg.AuthJWKSURL,
@@ -204,8 +200,6 @@ func main() {
 	slog.Default().Info("api authentication", "mode", cfg.AuthMode())
 
 	srv := &http.Server{
-		Addr:              net.JoinHostPort(cfg.Host, cfg.Port),
-		Handler:           apiServer.RoutesWithCORS(cfg.AllowedOrigins, cfg.CacheMaxAge),
 		Addr: net.JoinHostPort(cfg.Host, cfg.Port),
 		Handler: api.NewHandler(apiServer.
 			SetGrantStateReader(esc).
@@ -253,6 +247,46 @@ func monitorDatabasePool(ctx context.Context, st *store.Store) {
 			return
 		case <-ticker.C:
 			record()
+		}
+	}
+}
+
+// monitorIndexUsage reports PostgreSQL index usage once a day, so an index
+// nothing scans shows up as a drop candidate instead of silently costing
+// writes.
+func monitorIndexUsage(ctx context.Context, st *store.Store) {
+	const interval = 24 * time.Hour
+	report := func() {
+		indexes, err := st.IndexUsage(ctx)
+		if err != nil {
+			slog.Default().ErrorContext(ctx, "query index usage", "error", err)
+			return
+		}
+		candidates := 0
+		for _, index := range indexes {
+			slog.Default().InfoContext(ctx, "postgres index usage",
+				"schema", index.Schema, "table", index.Table, "index", index.Index,
+				"scans", index.Scans, "tuples_read", index.TuplesRead,
+				"tuples_fetched", index.TuplesFetched, "size_bytes", index.SizeBytes)
+			if index.DropCandidate && index.Scans == 0 {
+				candidates++
+				slog.Default().WarnContext(ctx, "postgres index has no recorded scans; review before dropping",
+					"schema", index.Schema, "table", index.Table, "index", index.Index,
+					"size_bytes", index.SizeBytes)
+			}
+		}
+		metrics.SetUnusedIndexCandidates(candidates)
+	}
+
+	report()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			report()
 		}
 	}
 }
