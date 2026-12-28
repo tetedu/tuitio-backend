@@ -25,6 +25,13 @@ import (
 // one transaction, and every write is idempotent, so a replay after a crash
 // converges to the same state.
 type Indexer struct {
+	rpc             *rpc.Client
+	store           *store.Store
+	contracts       []string
+	poll            time.Duration
+	startLedger     uint32
+	broker          *activity.Broker
+	invalidateCache func(...string)
 	rpc         *rpc.Client
 	store       *store.Store
 	contracts   []string
@@ -55,6 +62,10 @@ func (ix *Indexer) SetBroker(b *activity.Broker) {
 	ix.broker = b
 }
 
+// SetCacheInvalidator attaches the API's response-cache invalidator. It is
+// called after indexed read-model data is committed.
+func (ix *Indexer) SetCacheInvalidator(invalidate func(...string)) {
+	ix.invalidateCache = invalidate
 // SetWebhookService attaches the webhook dispatcher. When set, every grant
 // state change applied by the indexer is queued for webhook delivery.
 func (ix *Indexer) SetWebhookService(s *webhook.Service) {
@@ -220,6 +231,8 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			span.SetStatus(codes.Error, err.Error())
 			return
 		}
+		if ix.invalidateCache != nil {
+			ix.invalidateCache(resourcesForApplied(applied)...)
 		for _, a := range applied {
 			metrics.RecordEventApplied(a.Event)
 		}
@@ -239,6 +252,27 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 		}
 		// Full page: keep paging from past the highest ledger seen.
 	}
+}
+
+func resourcesForApplied(events []store.Applied) []string {
+	resources := make(map[string]struct{})
+	for _, event := range events {
+		switch event.Event {
+		case "institution_registered", "institution_verified", "institution_suspended", "payout_updated":
+			resources["institutions"] = struct{}{}
+			resources["stats"] = struct{}{}
+			resources["institution-stats"] = struct{}{}
+		case "grant_created", "term_attested", "term_released", "term_disputed", "dispute_resolved", "term_refunded", "grant_cancelled":
+			resources["grants"] = struct{}{}
+			resources["stats"] = struct{}{}
+			resources["institution-stats"] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(resources))
+	for resource := range resources {
+		out = append(out, resource)
+	}
+	return out
 }
 
 // decodeEvent turns a raw RPC event into a store write (or nil for the
@@ -430,6 +464,10 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
 		}
+		if ix.invalidateCache != nil {
+			ix.invalidateCache("activity")
+		}
+		if ix.broker != nil {
 		slog.Default().DebugContext(ctx, "indexer event recorded",
 			"ledger", ev.Ledger,
 			"tx_hash", ev.TxHash,

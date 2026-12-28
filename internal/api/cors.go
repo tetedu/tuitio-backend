@@ -190,6 +190,12 @@ func NewHandler(s *Server, origins []string, maxAge ...int) http.Handler {
 	if len(maxAge) > 0 {
 		age = maxAge[0]
 	}
+	if s.responseCache == nil {
+		s.responseCache = newResponseCache()
+	}
+	var handler http.Handler = newCORSMiddleware(origins, newCacheMiddlewareWithCache(
+		age, s.apiCacheTTL, s.cacheRouteTTLs, s.responseCache, s.Routes(),
+	))
 	var handler http.Handler = newCORSMiddleware(origins, newCacheMiddleware(age, s.Routes()))
 	// Auth sits inside request-id/logging (so a rejected request is still
 	// logged) but outside CORS and the cache, so a conditional request can

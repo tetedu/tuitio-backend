@@ -582,6 +582,23 @@ func TestReadinessReason(t *testing.T) {
 	}
 }
 
+func TestPoolReadinessReason(t *testing.T) {
+	cases := []struct {
+		name      string
+		available int32
+		minimum   int32
+		want      string
+	}{
+		{"at threshold", 1, 1, ""},
+		{"below threshold", 0, 1, "database pool connections below threshold"},
+		{"disabled threshold", 0, 0, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := poolReadinessReason(c.available, c.minimum); got != c.want {
+				t.Errorf("poolReadinessReason = %q, want %q", got, c.want)
+			}
+		})
 // TestHealthzIsPureLiveness pins that /healthz checks no dependency: with no
 // store at all the process is still alive, even though it is not ready.
 func TestHealthzIsPureLiveness(t *testing.T) {
@@ -650,6 +667,21 @@ func TestReadyzReflectsIndexerProgress(t *testing.T) {
 		t.Errorf("status = %v, want \"ready\"", post["status"])
 	}
 
+	srv.WithDBPoolReadiness(5)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("low-capacity status = %d, want 503 (body %s)", rec.Code, rec.Body.String())
+	}
+	var lowCapacity map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &lowCapacity); err != nil {
+		t.Fatalf("decode low-capacity response: %v", err)
+	}
+	if lowCapacity["reason"] != "database pool connections below threshold" {
+		t.Errorf("low-capacity reason = %v", lowCapacity["reason"])
+	}
+	if lowCapacity["db_pool_available_connections"] != float64(4) {
+		t.Errorf("available connections = %v, want 4", lowCapacity["db_pool_available_connections"])
 	expectNotReady := func(want string) {
 		t.Helper()
 		rec := httptest.NewRecorder()

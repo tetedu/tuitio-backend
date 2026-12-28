@@ -49,11 +49,17 @@ func main() {
 	}
 	log.LogConfig(context.Background(), cfg)
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	st, err := store.ConnectWithReadReplicaRetry(ctx, cfg.DatabaseURL, cfg.ReadDatabaseURL,
 	st, err := store.ConnectWithRetry(ctx, cfg.DatabaseURL,
 		time.Duration(cfg.DBConnectMaxWaitSeconds)*time.Second,
 		store.PoolConfig{
 			MaxConns:            cfg.DBMaxConns,
+			MinIdleConns:        cfg.DBMinIdleConns,
 			MaxConnLifetimeSecs: cfg.DBMaxConnLifetimeSeconds,
+			MaxConnIdleTimeSecs: cfg.DBMaxConnIdleTimeSeconds,
 		})
 	if err != nil {
 		slog.Default().Error("store connect failed", "error", err)
@@ -86,6 +92,11 @@ func main() {
 	// client stall never backs up the indexer.
 	broker := activity.NewBroker(256)
 	ix.SetBroker(broker)
+	apiServer := api.New(st).WithResponseCache(cfg.APICacheTTL, cfg.APICacheRouteTTLs).
+		SetActivityBroker(broker).
+		WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds) * time.Second).
+		WithDBPoolReadiness(cfg.DBReadyMinAvailableConns)
+	ix.SetCacheInvalidator(apiServer.CacheInvalidator())
 	// Webhook dispatcher: queues signed deliveries for grant state changes and
 	// retries failures with exponential backoff.
 	webhooks := webhook.New(st, webhook.Options{
@@ -193,6 +204,8 @@ func main() {
 	slog.Default().Info("api authentication", "mode", cfg.AuthMode())
 
 	srv := &http.Server{
+		Addr:              net.JoinHostPort(cfg.Host, cfg.Port),
+		Handler:           apiServer.RoutesWithCORS(cfg.AllowedOrigins, cfg.CacheMaxAge),
 		Addr: net.JoinHostPort(cfg.Host, cfg.Port),
 		Handler: api.NewHandler(apiServer.
 			SetGrantStateReader(esc).

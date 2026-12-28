@@ -75,6 +75,8 @@ func main() {
 	// Backfill from a recent ledger unless told otherwise.
 	startLedger := parseLedger(getenv("START_LEDGER", "0"))
 	ix := indexer.New(rpc.New(rpcURL), st, []string{registry, escrow}, 10*time.Second, startLedger)
+	apiServer := api.New(st)
+	ix.SetCacheInvalidator(apiServer.CacheInvalidator())
 	webhooks := webhook.New(st, webhook.Options{})
 	ix.SetWebhookService(webhooks)
 	go ix.Run(ctx)
@@ -85,6 +87,7 @@ func main() {
 	host := getenv("HOST", "0.0.0.0")
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(host, apiPort),
+		Handler:           apiServer.RoutesWithCORS(origins),
 		Handler:           api.NewHandler(api.New(st).WithoutAuth(), origins),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
