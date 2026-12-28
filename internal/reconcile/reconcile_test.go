@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"sort"
 	"testing"
 
@@ -423,5 +424,120 @@ func TestPropagatesTransientListRPCError(t *testing.T) {
 
 	if _, err := Run(ctx, cf, cf, newMemRepo()); err == nil {
 		t.Fatal("expected transient RPC error on list() to abort Run")
+	}
+}
+
+func TestReconcileConvergesFromGeneratedReadModelDrift(t *testing.T) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewSource(20261228))
+
+	for iteration := 0; iteration < 64; iteration++ {
+		t.Run(fmt.Sprintf("state_%02d", iteration), func(t *testing.T) {
+			cf := chainFixture()
+			cf.next = 4
+			for id := uint64(1); id < cf.next; id++ {
+				cf.grants[id] = chain.GrantState{
+					Sponsor: sponsor, Beneficiary: fmt.Sprintf("%s_%d", student, id),
+					Institution: fmt.Sprintf("%s_%d", school, id), Token: token,
+					TermAmount: int64(1000 + id), TermsTotal: 3, NextTerm: uint32(id % 3),
+					Status: chain.GrantActive, CreatedAt: 2000 + id,
+				}
+				cf.terms[[2]uint64{id, 0}] = chain.TermState{Status: chain.TermReleased, AttestedAt: 3000 + id, ReleaseAfter: 4000 + id}
+				cf.terms[[2]uint64{id, 1}] = chain.TermState{Status: chain.TermPending}
+				address := fmt.Sprintf("%s_%d", school, id)
+				cf.insts[address] = chain.InstitutionState{
+					Admin: address, Payout: address, Name: fmt.Sprintf("School %d", id),
+					Country: "RW", Status: chain.InstitutionVerified, RegisteredAt: 5000 + id,
+				}
+			}
+
+			want := newMemRepo()
+			if _, err := Run(ctx, cf, cf, want); err != nil {
+				t.Fatalf("build expected read model: %v", err)
+			}
+			repo := cloneMemRepo(want)
+			driftReadModel(repo, rng)
+
+			if _, err := Run(ctx, cf, cf, repo); err != nil {
+				t.Fatalf("reconcile drifted state: %v", err)
+			}
+			second, err := Run(ctx, cf, cf, repo)
+			if err != nil {
+				t.Fatalf("verify converged state: %v", err)
+			}
+			if !second.Clean() {
+				t.Fatalf("reconciliation did not converge: %s; drift=%v", second, second.Drift)
+			}
+
+			for id, expected := range want.grants {
+				if got := repo.grants[id]; !grantEqual(got, expected) {
+					t.Errorf("grant %d = %+v, want %+v", id, got, expected)
+				}
+			}
+			for key, expected := range want.terms {
+				got, ok := repo.terms[key]
+				if !ok || !termEqual(got, expected) {
+					t.Errorf("term %v = %+v (present %t), want %+v", key, got, ok, expected)
+				}
+			}
+			for address, expected := range want.insts {
+				if got := repo.insts[address]; !institutionEqual(got, expected) {
+					t.Errorf("institution %s = %+v, want %+v", address, got, expected)
+				}
+			}
+		})
+	}
+}
+
+func cloneMemRepo(source *memRepo) *memRepo {
+	clone := newMemRepo()
+	for id, grant := range source.grants {
+		clone.grants[id] = grant
+	}
+	for key, term := range source.terms {
+		clone.terms[key] = term
+	}
+	for address, institution := range source.insts {
+		clone.insts[address] = institution
+	}
+	return clone
+}
+
+func driftReadModel(repo *memRepo, rng *rand.Rand) {
+	for id, grant := range repo.grants {
+		switch rng.Intn(4) {
+		case 0:
+			delete(repo.grants, id)
+		case 1:
+			grant.Status = "drifted"
+			repo.grants[id] = grant
+		case 2:
+			grant.NextTerm++
+			repo.grants[id] = grant
+		}
+	}
+	for key, term := range repo.terms {
+		switch rng.Intn(4) {
+		case 0:
+			delete(repo.terms, key)
+		case 1:
+			term.Status = "drifted"
+			repo.terms[key] = term
+		case 2:
+			term.AttestedAt++
+			repo.terms[key] = term
+		}
+	}
+	for address, institution := range repo.insts {
+		switch rng.Intn(4) {
+		case 0:
+			delete(repo.insts, address)
+		case 1:
+			institution.Status = "drifted"
+			repo.insts[address] = institution
+		case 2:
+			institution.Name = "drifted"
+			repo.insts[address] = institution
+		}
 	}
 }

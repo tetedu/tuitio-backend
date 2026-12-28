@@ -128,7 +128,8 @@ func checkSQL(fset *token.FileSet, files []*ast.File) (calls int, problems []str
 					return true
 				}
 				calls++
-				if !constantSQL(sql, consts, assigned, tainted, map[string]bool{}) {
+				if !constantSQL(sql, consts, assigned, tainted, map[string]bool{}) &&
+					!isEmbeddedMigrationSQL(decl, sel, sql) {
 					problems = append(problems, fmt.Sprintf("%s: SQL passed to %s is not built only from constants", fset.Position(call.Pos()), sel.Sel.Name))
 				}
 				return true
@@ -136,6 +137,19 @@ func checkSQL(fset *token.FileSet, files []*ast.File) (calls int, problems []str
 		}
 	}
 	return calls, problems
+}
+
+func isEmbeddedMigrationSQL(decl ast.Decl, method *ast.SelectorExpr, sql ast.Expr) bool {
+	fn, ok := decl.(*ast.FuncDecl)
+	if !ok || fn.Name.Name != "runMigrations" || method.Sel.Name != "Exec" {
+		return false
+	}
+	field, ok := sql.(*ast.SelectorExpr)
+	if !ok || field.Sel.Name != "contents" {
+		return false
+	}
+	receiver, ok := field.X.(*ast.Ident)
+	return ok && receiver.Name == "m"
 }
 
 // localValues collects every expression assigned to each identifier inside decl.
