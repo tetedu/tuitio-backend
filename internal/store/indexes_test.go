@@ -65,6 +65,18 @@ func explainPlan(t *testing.T, st *Store, query string, args ...any) string {
 func seedGrantsForPlanner(t *testing.T, st *Store) {
 	t.Helper()
 	ctx := context.Background()
+	// grants.institution is a foreign key onto institutions(address), so the
+	// two schools these rows name have to exist before them.
+	for _, address := range []string{"GSCHOOL-0", "GSCHOOL-100"} {
+		if _, err := st.pool.Exec(ctx, `
+			INSERT INTO institutions (address, payout, name, country, status, registered_at)
+			VALUES ($1, $2, $3, 'RW', 'verified', 0)
+			ON CONFLICT (address) DO NOTHING`,
+			address, address+"-PAYOUT", address,
+		); err != nil {
+			t.Fatalf("seed institution %s: %v", address, err)
+		}
+	}
 	const n = 500
 	for i := 0; i < n; i++ {
 		sponsor := "GSPONSOR-0"

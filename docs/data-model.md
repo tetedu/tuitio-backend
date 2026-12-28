@@ -9,7 +9,7 @@ The Go test `TestDataModelDocsMatchSchema` compares this page's schema checksum
 with the embedded DDL, so changes to the schema require an intentional update
 to this reference. Run `go test ./internal/store` after editing either.
 
-<!-- schema-sha256: 0ce8c1c1c70d8ef10a717527054a9fa6ebf84e703b7f0775a53eb756949bcc3a -->
+<!-- schema-sha256: 4ec264ba80b1b6115040fcd6176883f8b4d9bb285c03fc9e605388d6c8090999 -->
 
 ## Entity relationship diagram
 
@@ -289,6 +289,16 @@ creates these explicit indexes:
 | `institutions_deleted_idx` | `institutions` | (`deleted_at`) WHERE `deleted_at IS NOT NULL` | Soft-delete review and purge |
 | `grants_deleted_idx` | `grants` | (`deleted_at`) WHERE `deleted_at IS NOT NULL` | Soft-delete review and purge |
 | `indexer_gaps_detected_idx` | `indexer_gaps` | (`detected_at` DESC) | Newest gaps first |
+| `activity_ledger_seen_at_idx` | `activity` | (`ledger` DESC, `seen_at` DESC) | Activity feed ordering within a ledger |
+| `activity_grant_idx` | `activity` | ((`payload->>'GrantID'`)) | Activity for one grant |
+| `activity_grant_id_idx` | `activity` | ((`payload->>'GrantID'`), `ledger`, `event_id`) | Activity for one grant, in order, keyset-paginated |
+| `grants_beneficiary_idx` | `grants` | (`beneficiary`, `grant_id` DESC) | Beneficiary filter and grant ordering |
+| `grants_token_idx` | `grants` | (`token`, `grant_id` DESC) | Token filter and grant ordering |
+| `dead_letters_ledger_idx` | `dead_letters` | (`ledger` DESC) | Newest undecodable events first |
+| `subscriptions_address_idx` | `subscriptions` | (`address`) | A subscriber's own subscriptions |
+| `notifications_pending_idx` | `notifications` | (`status`, `id`) WHERE `status = 'pending'` | The delivery queue's claim scan |
+| `webhook_deliveries_due_idx` | `webhook_deliveries` | (`next_attempt_at`) WHERE `status IN ('pending', 'retrying')` | Deliveries due for an attempt |
+| `webhook_deliveries_sub_idx` | `webhook_deliveries` | (`subscription_id`, `id` DESC) | One subscription's delivery history |
 
 ## Constraints and relationships
 
@@ -296,6 +306,24 @@ creates these explicit indexes:
   `activity.event_key`, and the composite `terms(grant_id, term_index)`.
 - The singleton indexer row is constrained to `id = 1`.
 - Required fields, defaults, and nullable columns are listed in each table.
-- There are no foreign-key constraints or additional unique/check constraints.
-  The relationships between grants, institutions, terms, and activity are
-  maintained by event application and reconciliation in the service.
+- Foreign keys: `grants.institution` references `institutions(address)`;
+  `terms.grant_id` references `grants(grant_id)` and cascades on delete, as do
+  `institution_ratings.institution`, `institution_ratings.grant_id`,
+  `webhook_deliveries.subscription_id` and `notifications.subscription_id`.
+  A grant therefore cannot be written before the institution it names, which
+  is why event application orders institution registration ahead of it.
+- Check constraints: `institutions.status` is one of `pending`, `verified` or
+  `suspended`; `grants.status` is one of `active`, `completed` or `cancelled`;
+  `terms.status` is one of `pending`, `attested`, `released`, `disputed` or
+  `refunded`. Ledger timestamps and counts (`registered_at`, `created_at`,
+  `attested_at`, `release_after`, `term_amount`, `rating_count`,
+  `terms.term_index`) are non-negative, `grants.terms_total` is positive,
+  `grants.next_term` is between zero and `terms_total`, and
+  `institution_ratings.rating` is between one and five.
+- Unique constraints: one rating per `(sponsor, institution)`; one delivery per
+  `(subscription_id, event_key)` in both `webhook_deliveries` and
+  `notifications`; one subscription per
+  `(address, target_type, target_id, channel, webhook_url)`.
+- Beyond those, the relationships between grants, institutions, terms and
+  activity are maintained by event application and reconciliation in the
+  service.

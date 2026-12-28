@@ -265,6 +265,13 @@ func TestApplyBatchesWritesWithoutChangingEventOrder(t *testing.T) {
 	st.writeBatchSize = 10
 	ctx := context.Background()
 	events := []Applied{
+		// grants.institution is a foreign key, so the school these grants name
+		// has to be registered before them. That ordering is the chain's as
+		// well: a grant cannot be created for an unverified institution.
+		{Event: "institution_registered", Ledger: 1, Decoded: UpsertInstitution{
+			Address: "I", Payout: "I-PAYOUT", Name: "Batched College", Country: "RW",
+			Status: "verified", RegisteredAt: 1,
+		}},
 		{Event: "grant_created", Ledger: 1, Decoded: UpsertGrant{
 			GrantID: 1, Sponsor: "S", Beneficiary: "B", Institution: "I", Token: "T",
 			TermAmount: 10, TermsTotal: 2,
