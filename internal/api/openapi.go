@@ -107,6 +107,21 @@ func openAPIPaths() map[string]any {
 				},
 			},
 		},
+		// An older, flatter spelling of /healthz/rpc that reports the ledger
+		// it reached as well as reachability. Nothing in the repository calls
+		// it and no deployment health check points at it, so it is documented
+		// rather than removed: it works, and the spec is the record of what the
+		// service answers.
+		"/rpchealthz": map[string]any{
+			"get": map[string]any{
+				"summary":     "RPC-reachability probe reporting the latest ledger seen",
+				"operationId": "getRpcHealthz",
+				"responses": map[string]any{
+					"200": responseRef("Status"),
+					"503": responseRef("Status"),
+				},
+			},
+		},
 		"/readyz": map[string]any{
 			"get": map[string]any{
 				"summary":     "Readiness probe (database reachable, indexer fresh and near the chain tip)",

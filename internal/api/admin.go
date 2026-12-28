@@ -61,6 +61,19 @@ func (s *Server) adminRoutes() []route {
 		{"GET", "/api/admin/audit", s.adminAudit},
 		{"POST", "/api/admin/reload", s.reloadConfig},
 		{"POST", "/api/admin/grants/import", s.importGrants},
+		{"GET", "/api/admin/dashboard", s.healthDashboard},
+		{"GET", "/api/admin/gaps", s.gaps},
+		// Soft delete and its inverse. Every one of these had a handler, an
+		// OpenAPI entry and a test, and no row in this table: the namespace is
+		// sealed with a 404 handler, so an unregistered admin path answers 404
+		// rather than falling through, and the loss was silent.
+		{"GET", "/api/admin/grants/deleted", s.deletedGrants},
+		{"DELETE", "/api/admin/grants/{id}", s.deleteGrant},
+		{"POST", "/api/admin/grants/{id}/restore", s.restoreGrant},
+		{"GET", "/api/admin/institutions/deleted", s.deletedInstitutions},
+		{"DELETE", "/api/admin/institutions/{address}", s.deleteInstitution},
+		{"POST", "/api/admin/institutions/{address}/restore", s.restoreInstitution},
+		{"POST", "/api/admin/purge", s.purge},
 	}
 }
 
