@@ -185,13 +185,16 @@ func (m *corsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		// Preflight: answer only allowed origins requesting an allowed
 		// method; everything else gets the browser's default rejection.
+		// A rejected preflight still answers in the API's problem+json shape,
+		// so an operator reading the response can tell an access-control
+		// refusal from a route that does not exist.
 		if !allowed {
-			w.WriteHeader(http.StatusForbidden)
+			writeError(w, http.StatusForbidden, "origin not allowed")
 			return
 		}
 		if method := r.Header.Get("Access-Control-Request-Method"); method != "" &&
 			!corsMethodAllowed(method) {
-			w.WriteHeader(http.StatusForbidden)
+			writeError(w, http.StatusForbidden, "method not allowed")
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
