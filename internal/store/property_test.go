@@ -61,7 +61,6 @@ func TestPropertyGrantRoundTrip(t *testing.T) {
 
 	prop := func(seed int64) bool {
 		r := rand.New(rand.NewSource(seed))
-		inst := testfixtures.RandomInstitution(r)
 		want := testfixtures.RandomGrant(r)
 		if !ensureInstitution(ctx, t, st, want, r) {
 			return false

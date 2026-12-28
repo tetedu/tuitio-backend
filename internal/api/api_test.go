@@ -27,9 +27,24 @@ import (
 
 // fakeRPC is a minimal rpcPinger for exercising GET /healthz/rpc without a
 // real Soroban RPC endpoint.
-type fakeRPC struct{ err error }
+type fakeRPC struct {
+	err    error
+	ledger uint32
+}
 
 func (f fakeRPC) Ping(ctx context.Context) error { return f.err }
+
+// LatestLedger reports the configured ledger, or 1 when a test left it at
+// the zero value, so a fake that only cares about Ping still looks healthy.
+func (f fakeRPC) LatestLedger(ctx context.Context) (uint32, error) {
+	if f.err != nil {
+		return 0, f.err
+	}
+	if f.ledger == 0 {
+		return 1, nil
+	}
+	return f.ledger, nil
+}
 
 // TestHealthRPCUnconfiguredReports503 asserts the endpoint fails closed when
 // no RPC client was attached, matching how /healthz behaves without a store.
@@ -599,6 +614,9 @@ func TestPoolReadinessReason(t *testing.T) {
 				t.Errorf("poolReadinessReason = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
 // TestHealthzIsPureLiveness pins that /healthz checks no dependency: with no
 // store at all the process is still alive, even though it is not ready.
 func TestHealthzIsPureLiveness(t *testing.T) {
@@ -682,6 +700,8 @@ func TestReadyzReflectsIndexerProgress(t *testing.T) {
 	}
 	if lowCapacity["db_pool_available_connections"] != float64(4) {
 		t.Errorf("available connections = %v, want 4", lowCapacity["db_pool_available_connections"])
+	}
+
 	expectNotReady := func(want string) {
 		t.Helper()
 		rec := httptest.NewRecorder()

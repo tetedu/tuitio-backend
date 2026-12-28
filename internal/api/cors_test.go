@@ -158,8 +158,11 @@ func TestCORSOriginValidation(t *testing.T) {
 				if rec.Header().Get("Vary") != "Origin" {
 					t.Errorf("Vary = %q, want Origin", rec.Header().Get("Vary"))
 				}
-				if rec.Header().Get("Access-Control-Allow-Methods") != "GET, OPTIONS" {
+				if rec.Header().Get("Access-Control-Allow-Methods") != corsAllowMethodsHeader {
 					t.Errorf("allow-methods = %q", rec.Header().Get("Access-Control-Allow-Methods"))
+				}
+				if got := rec.Header().Get("Access-Control-Expose-Headers"); got != "X-Request-Id" {
+					t.Errorf("expose-headers = %q, want X-Request-Id", got)
 				}
 				return
 			}
@@ -177,9 +180,6 @@ func TestCORSOriginValidation(t *testing.T) {
 				}
 			}
 		})
-	}
-	if got := rec.Header().Get("Access-Control-Expose-Headers"); got != "X-Request-Id" {
-		t.Errorf("expose-headers = %q, want X-Request-Id", got)
 	}
 }
 
@@ -203,7 +203,7 @@ func TestCORSPreflightAllowedOrigin(t *testing.T) {
 	if got := rec.Header().Get("Vary"); got != "Origin" {
 		t.Errorf("Vary = %q, want Origin", got)
 	}
-	if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "GET, OPTIONS" {
+	if got := rec.Header().Get("Access-Control-Allow-Methods"); got != corsAllowMethodsHeader {
 		t.Errorf("allow-methods = %q", got)
 	}
 	if got := rec.Header().Get("Access-Control-Max-Age"); got != "86400" {
@@ -271,11 +271,14 @@ func TestCORSPreflightWildcardSubdomainAllowed(t *testing.T) {
 	}
 }
 
+// TestCORSPreflightDisallowedMethodIsForbidden uses TRACE: the API routes
+// GET, POST, PUT and DELETE, so a method outside corsAllowedMethods is what
+// the preflight guard is meant to reject.
 func TestCORSPreflightDisallowedMethodIsForbidden(t *testing.T) {
 	h := corsServer([]string{"https://app.example.com"})
 	req := httptest.NewRequest(http.MethodOptions, "/api/grants", nil)
 	req.Header.Set("Origin", "https://app.example.com")
-	req.Header.Set("Access-Control-Request-Method", "DELETE")
+	req.Header.Set("Access-Control-Request-Method", http.MethodTrace)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
