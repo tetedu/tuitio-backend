@@ -74,7 +74,7 @@ func (s *Store) ReloadDatabaseURL(ctx context.Context, databaseURL string, opts 
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
-	if _, err := pool.Exec(ctx, schema+auditSchema); err != nil {
+	if err := migratePool(ctx, pool); err != nil {
 		pool.Close()
 		return err
 	}
@@ -316,8 +316,7 @@ func (s *Store) ConnectionPoolStats() (acquired, maximum int32) {
 // migrate applies every schema migration embedded under migrations/ that
 // schema_migrations does not yet record, in version order. See migrate.go.
 func (s *Store) migrate(ctx context.Context) error {
-	_, err := s.currentPool().Exec(ctx, schema+auditSchema)
-	return err
+	return migratePool(ctx, s.currentPool())
 }
 
 const schema = `

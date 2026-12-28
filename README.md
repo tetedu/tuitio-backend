@@ -280,6 +280,9 @@ API — with no database provisioning:
 go run ./cmd/devstack    # API on :8080, Postgres on :54329
 ```
 
+Set `DEVSTACK_POSTGRES_PORT` to override the embedded Postgres port when running
+multiple local stacks or tests concurrently.
+
 Against a real database:
 
 ```bash
