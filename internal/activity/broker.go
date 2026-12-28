@@ -14,6 +14,7 @@ import (
 // it records the corresponding row. It mirrors store.Activity so clients can
 // treat streamed events identically to the rows returned by GET /api/activity.
 type Event struct {
+	ID       int64           `json:"id"`
 	Ledger   int64           `json:"ledger"`
 	TxHash   string          `json:"tx_hash"`
 	Contract string          `json:"contract"`
@@ -32,6 +33,7 @@ type Event struct {
 type Broker struct {
 	mu          sync.RWMutex
 	subscribers map[chan Event]struct{}
+	filters     map[chan Event]func(Event) bool
 	bufSize     int
 	closed      bool
 }
@@ -44,6 +46,7 @@ func NewBroker(bufSize int) *Broker {
 	}
 	return &Broker{
 		subscribers: make(map[chan Event]struct{}),
+		filters:     make(map[chan Event]func(Event) bool),
 		bufSize:     bufSize,
 	}
 }
@@ -52,7 +55,20 @@ func NewBroker(bufSize int) *Broker {
 // events plus a cancel function. The caller MUST call cancel when the client
 // disconnects (for example from r.Context().Done()) so the subscription is
 // reclaimed.
+//
+// It receives every event; see SubscribeFiltered to receive only some.
 func (b *Broker) Subscribe() (<-chan Event, func()) {
+	return b.SubscribeFiltered(nil)
+}
+
+// SubscribeFiltered is Subscribe limited to the events match accepts. A nil
+// match accepts everything.
+//
+// The filter is applied here rather than in the consumer so an event the
+// subscriber does not want never takes a slot in its buffer: a narrow
+// subscription cannot then be made to miss its own events by traffic it had
+// filtered out.
+func (b *Broker) SubscribeFiltered(match func(Event) bool) (<-chan Event, func()) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -62,6 +78,9 @@ func (b *Broker) Subscribe() (<-chan Event, func()) {
 	}
 	ch := make(chan Event, b.bufSize)
 	b.subscribers[ch] = struct{}{}
+	if match != nil {
+		b.filters[ch] = match
+	}
 	b.mu.Unlock()
 	cancel := func() {
 		b.mu.Lock()
@@ -70,6 +89,7 @@ func (b *Broker) Subscribe() (<-chan Event, func()) {
 			return
 		}
 		delete(b.subscribers, ch)
+		delete(b.filters, ch)
 		close(ch)
 	}
 	return ch, cancel
@@ -83,6 +103,9 @@ func (b *Broker) Publish(ev Event) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	for ch := range b.subscribers {
+		if match, ok := b.filters[ch]; ok && !match(ev) {
+			continue
+		}
 		select {
 		case ch <- ev:
 			// delivered
