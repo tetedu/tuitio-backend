@@ -364,6 +364,27 @@ DO $$ BEGIN
     END IF;
 END $$;
 
+-- Soft delete: a deleted row keeps its data and gains a deleted_at stamp.
+-- Normal reads filter the row out; admin endpoints read and restore it.
+ALTER TABLE institutions ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE grants ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS institutions_deleted_idx ON institutions (deleted_at) WHERE deleted_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS grants_deleted_idx ON grants (deleted_at) WHERE deleted_at IS NOT NULL;
+
+-- One row per ledger-range gap the indexer detected. The gap is written before
+-- the targeted backfill runs and updated with its outcome, so a crash during
+-- recovery still leaves a record of what was missing.
+CREATE TABLE IF NOT EXISTS indexer_gaps (
+    id            BIGSERIAL PRIMARY KEY,
+    gap_from      BIGINT NOT NULL,
+    gap_to        BIGINT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'detected',
+    detected_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at  TIMESTAMPTZ,
+    note          TEXT
+);
+CREATE INDEX IF NOT EXISTS indexer_gaps_detected_idx ON indexer_gaps (detected_at DESC);
+
 CREATE TABLE IF NOT EXISTS terms (
     grant_id      BIGINT NOT NULL,
     term_index    INT NOT NULL,
@@ -612,16 +633,6 @@ func (s *Store) RecordProgress(ctx context.Context, cursor, chainTip int64) erro
 		    chain_tip = GREATEST(chain_tip, $2),
 		    updated_at = now()
 		WHERE id = 1`, cursor, chainTip)
-	return err
-}
-
-// RecordGap notes that history was skipped because it aged out of the RPC's
-// retention window. The read model is incomplete across this range.
-func (s *Store) RecordGap(ctx context.Context, from, to int64) error {
-	_, err := s.currentPool().Exec(ctx, `
-		UPDATE indexer_state
-		SET last_gap_from = $1, last_gap_to = $2, last_gap_at = now()
-		WHERE id = 1`, from, to)
 	return err
 }
 
@@ -1206,12 +1217,13 @@ func (s *Store) DeadLetterCount(ctx context.Context) (int64, error) {
 // ----- read model types ------------------------------------------------------
 
 type Institution struct {
-	Address      string `json:"address"`
-	Payout       string `json:"payout"`
-	Name         string `json:"name"`
-	Country      string `json:"country"`
-	Status       string `json:"status"`
-	RegisteredAt int64  `json:"registered_at"`
+	Address      string     `json:"address"`
+	Payout       string     `json:"payout"`
+	Name         string     `json:"name"`
+	Country      string     `json:"country"`
+	Status       string     `json:"status"`
+	RegisteredAt int64      `json:"registered_at"`
+	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
 }
 
 type Review struct {
@@ -1306,17 +1318,18 @@ func (s *Store) InstitutionReviews(ctx context.Context, institution string) ([]R
 }
 
 type Grant struct {
-	GrantID      int64  `json:"grant_id"`
-	Sponsor      string `json:"sponsor"`
-	Beneficiary  string `json:"beneficiary"`
-	Institution  string `json:"institution"`
-	Token        string `json:"token"`
-	TermAmount   int64  `json:"term_amount"`
-	TermsTotal   int    `json:"terms_total"`
-	NextTerm     int    `json:"next_term"`
-	Status       string `json:"status"`
-	CreatedAt    int64  `json:"created_at"`
-	LockedAmount int64  `json:"locked_amount"`
+	GrantID      int64      `json:"grant_id"`
+	Sponsor      string     `json:"sponsor"`
+	Beneficiary  string     `json:"beneficiary"`
+	Institution  string     `json:"institution"`
+	Token        string     `json:"token"`
+	TermAmount   int64      `json:"term_amount"`
+	TermsTotal   int        `json:"terms_total"`
+	NextTerm     int        `json:"next_term"`
+	Status       string     `json:"status"`
+	CreatedAt    int64      `json:"created_at"`
+	LockedAmount int64      `json:"locked_amount"`
+	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
 }
 
 type Term struct {
@@ -1390,7 +1403,7 @@ type InstitutionStats struct {
 // ----- queries ---------------------------------------------------------------
 
 func (s *Store) Institutions(ctx context.Context) ([]Institution, error) {
-	rows, err := s.queryRead(ctx, `SELECT address, payout, name, country, status, registered_at FROM institutions ORDER BY registered_at DESC`)
+	rows, err := s.queryRead(ctx, `SELECT address, payout, name, country, status, registered_at FROM institutions WHERE deleted_at IS NULL ORDER BY registered_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1409,7 +1422,7 @@ func (s *Store) Institutions(ctx context.Context) ([]Institution, error) {
 func (s *Store) Institution(ctx context.Context, address string) (Institution, error) {
 	var i Institution
 	err := s.queryRowRead(ctx,
-		`SELECT address, payout, name, country, status, registered_at FROM institutions WHERE address = $1`, address,
+		`SELECT address, payout, name, country, status, registered_at FROM institutions WHERE address = $1 AND deleted_at IS NULL`, address,
 	).Scan(&i.Address, &i.Payout, &i.Name, &i.Country, &i.Status, &i.RegisteredAt)
 	return i, err
 }
@@ -1436,7 +1449,8 @@ func (s *Store) GrantsFiltered(ctx context.Context, f GrantFilter) ([]Grant, err
 		SELECT grant_id, sponsor, beneficiary, institution, token, term_amount, terms_total, next_term, status, created_at,
 		       CASE WHEN status = 'active' THEN term_amount * (terms_total - next_term) ELSE 0 END AS locked_amount
 		FROM grants
-		WHERE ($1 = '' OR sponsor = $1)
+		WHERE deleted_at IS NULL
+		  AND ($1 = '' OR sponsor = $1)
 		  AND ($2 = '' OR institution = $2)
 		  AND ($3 = '' OR status = $3)
 		  AND ($4 = '' OR beneficiary = $4)
@@ -1534,7 +1548,7 @@ func (s *Store) Grant(ctx context.Context, grantID int64) (Grant, error) {
 	err := s.queryRowRead(ctx, `
 		SELECT grant_id, sponsor, beneficiary, institution, token, term_amount, terms_total, next_term, status, created_at,
 		       CASE WHEN status = 'active' THEN term_amount * (terms_total - next_term) ELSE 0 END
-		FROM grants WHERE grant_id = $1`, grantID,
+		FROM grants WHERE grant_id = $1 AND deleted_at IS NULL`, grantID,
 	).Scan(&g.GrantID, &g.Sponsor, &g.Beneficiary, &g.Institution, &g.Token, &g.TermAmount, &g.TermsTotal, &g.NextTerm, &g.Status, &g.CreatedAt, &g.LockedAmount)
 	return g, err
 }
@@ -1546,7 +1560,7 @@ func (s *Store) Terms(ctx context.Context, grantID int64) ([]Term, error) {
 	var nextTerm int
 	var status string
 	if err := s.queryRowRead(ctx,
-		`SELECT terms_total, next_term, status FROM grants WHERE grant_id = $1`, grantID,
+		`SELECT terms_total, next_term, status FROM grants WHERE grant_id = $1 AND deleted_at IS NULL`, grantID,
 	).Scan(&total, &nextTerm, &status); err != nil {
 		return nil, err
 	}
@@ -1630,6 +1644,8 @@ func (s *Store) DueTerms(ctx context.Context, now int64, limit int) ([]DueTerm, 
 		JOIN terms t ON t.grant_id = g.grant_id AND t.term_index = g.next_term
 		JOIN institutions i ON i.address = g.institution
 		WHERE g.status = 'active'
+		  AND g.deleted_at IS NULL
+		  AND i.deleted_at IS NULL
 		  AND t.status = 'attested'
 		  AND t.release_after <= $1
 		  AND i.status = 'verified'
@@ -1712,10 +1728,10 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var st Stats
 	err := s.queryRowRead(ctx, `
 		SELECT
-		  (SELECT COUNT(*) FROM institutions),
-		  (SELECT COUNT(*) FROM institutions WHERE status = 'verified'),
-		  (SELECT COUNT(*) FROM grants),
-		  (SELECT COUNT(*) FROM grants WHERE status = 'active'),
+		  (SELECT COUNT(*) FROM institutions WHERE deleted_at IS NULL),
+		  (SELECT COUNT(*) FROM institutions WHERE status = 'verified' AND deleted_at IS NULL),
+		  (SELECT COUNT(*) FROM grants WHERE deleted_at IS NULL),
+		  (SELECT COUNT(*) FROM grants WHERE status = 'active' AND deleted_at IS NULL),
 		  (SELECT COUNT(*) FROM terms WHERE status = 'released'),
 		  (SELECT COUNT(*) FROM terms WHERE status = 'disputed'),
 		  (SELECT COUNT(*) FROM terms WHERE status = 'refunded')`,
@@ -1766,7 +1782,7 @@ func (s *Store) InvalidateStatsCache() {
 // that looks like a real (empty) school.
 func (s *Store) InstitutionStats(ctx context.Context, address string) (InstitutionStats, error) {
 	var exists string
-	if err := s.queryRowRead(ctx, `SELECT address FROM institutions WHERE address = $1`, address).Scan(&exists); err != nil {
+	if err := s.queryRowRead(ctx, `SELECT address FROM institutions WHERE address = $1 AND deleted_at IS NULL`, address).Scan(&exists); err != nil {
 		return InstitutionStats{}, err
 	}
 
@@ -1788,7 +1804,7 @@ func (s *Store) InstitutionStats(ctx context.Context, address string) (Instituti
 			COALESCE(SUM(CASE WHEN t.status = 'released' THEN g.term_amount ELSE 0 END), 0)
 		FROM grants g
 		LEFT JOIN terms t ON t.grant_id = g.grant_id
-		WHERE g.institution = $1`, address,
+		WHERE g.institution = $1 AND g.deleted_at IS NULL`, address,
 	).Scan(&grantsTotal, &totalTerms, &termsReleased, &termsRefunded, &termsDisputed, &totalReleased)
 	if err != nil {
 		return InstitutionStats{}, err

@@ -69,6 +69,7 @@ One row per institution registered by the protocol.
 | `country` | `TEXT` | `NOT NULL` |
 | `status` | `TEXT` | `NOT NULL`; default `'pending'` |
 | `registered_at` | `BIGINT` | `NOT NULL`; default `0` |
+| `deleted_at` | `TIMESTAMPTZ` | Nullable; set by an admin soft delete |
 
 ### `grants`
 
@@ -87,6 +88,7 @@ address, but is not a database foreign key.
 | `next_term` | `INT` | `NOT NULL`; default `0` |
 | `status` | `TEXT` | `NOT NULL`; default `'active'` |
 | `created_at` | `BIGINT` | `NOT NULL` |
+| `deleted_at` | `TIMESTAMPTZ` | Nullable; set by an admin soft delete |
 
 ### `terms`
 
@@ -254,6 +256,22 @@ decoding stays visible and inspectable here instead of being logged and skipped.
 | `error` | `TEXT` | `NOT NULL` |
 | `seen_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
 
+### `indexer_gaps`
+
+One row per ledger range the indexer had to skip. The row is written before the
+targeted backfill runs and updated with the outcome, so a crash mid-recovery
+still leaves a record of the missing history.
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `BIGSERIAL` | Primary key; `NOT NULL` |
+| `gap_from` | `BIGINT` | `NOT NULL` |
+| `gap_to` | `BIGINT` | `NOT NULL` |
+| `status` | `TEXT` | `NOT NULL`; default `'detected'` |
+| `detected_at` | `TIMESTAMPTZ` | `NOT NULL`; default `now()` |
+| `completed_at` | `TIMESTAMPTZ` | Nullable |
+| `note` | `TEXT` | Nullable |
+
 ## Indexes
 
 Primary keys create their corresponding unique B-tree indexes. The schema also
@@ -268,6 +286,9 @@ creates these explicit indexes:
 | `grants_institution_idx` | `grants` | (`institution`, `grant_id` DESC) | Institution filter and grant ordering |
 | `grants_status_idx` | `grants` | (`status`, `grant_id` DESC) | Status filter and grant ordering |
 | `institutions_registered_idx` | `institutions` | (`registered_at` DESC, `address` DESC) | Institution keyset pagination |
+| `institutions_deleted_idx` | `institutions` | (`deleted_at`) WHERE `deleted_at IS NOT NULL` | Soft-delete review and purge |
+| `grants_deleted_idx` | `grants` | (`deleted_at`) WHERE `deleted_at IS NOT NULL` | Soft-delete review and purge |
+| `indexer_gaps_detected_idx` | `indexer_gaps` | (`detected_at` DESC) | Newest gaps first |
 
 ## Constraints and relationships
 

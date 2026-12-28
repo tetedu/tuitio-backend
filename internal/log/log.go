@@ -223,6 +223,12 @@ func LogConfig(ctx context.Context, c config.Config) {
 		"db_ready_min_available_conns", c.DBReadyMinAvailableConns,
 		"api_cache_ttl", c.APICacheTTL.String(),
 		"api_cache_route_ttl_count", len(c.APICacheRouteTTLs),
+		"request_timeout_short_ms", c.RequestTimeoutShort.Milliseconds(),
+		"request_timeout_medium_ms", c.RequestTimeoutMedium.Milliseconds(),
+		"request_timeout_long_ms", c.RequestTimeoutLong.Milliseconds(),
+		"soft_delete_retention_seconds", c.SoftDeleteRetentionSeconds,
+		"webhook_enabled", c.WebhookURL != "",
+		"admin_token_set", c.AdminToken != "",
 		"admin_identities", len(c.AdminTokens),
 		"log_level", levelVar.Level().String(),
 	)

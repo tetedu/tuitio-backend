@@ -61,6 +61,7 @@ func TestPropertyGrantRoundTrip(t *testing.T) {
 
 	prop := func(seed int64) bool {
 		r := rand.New(rand.NewSource(seed))
+		inst := testfixtures.RandomInstitution(r)
 		want := testfixtures.RandomGrant(r)
 		if !ensureInstitution(ctx, t, st, want, r) {
 			return false
@@ -126,7 +127,9 @@ func TestPropertyTermRoundTrip(t *testing.T) {
 
 	prop := func(seed int64) bool {
 		r := rand.New(rand.NewSource(seed))
+		inst := testfixtures.RandomInstitution(r)
 		grant := testfixtures.RandomGrant(r)
+		grant.Institution = inst.Address
 		term := testfixtures.RandomTerm(r, grant.GrantID, grant.TermsTotal)
 		if !ensureInstitution(ctx, t, st, grant, r) {
 			return false

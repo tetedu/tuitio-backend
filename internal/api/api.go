@@ -20,6 +20,7 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/chain"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/store"
+	"github.com/tetedu/tuitio-backend/internal/webhook"
 )
 
 // defaultReadyMaxStale is how long the indexer may go without advancing before
@@ -69,6 +70,16 @@ type Server struct {
 	responseCache       *responseCache
 	apiCacheTTL         time.Duration
 	cacheRouteTTLs      map[string]time.Duration
+	// Per-category request budgets, set by WithTimeouts. A zero budget means
+	// the category falls back to requestTimeout.
+	timeoutShort  time.Duration
+	timeoutMedium time.Duration
+	timeoutLong   time.Duration
+
+	// prober and webhooks feed the admin dashboard. Both are optional.
+	prober           rpcProber
+	webhooks         *webhook.Queue
+	retentionSeconds int
 
 	// accessLogSampleRate controls LoggingMiddleware's sampling of successful
 	// requests; see WithAccessLogSampleRate. 0 behaves as 1 (log everything).
@@ -138,6 +149,8 @@ type apiStore interface {
 	Apply(context.Context, []store.Applied, int64) error
 	ImportGrants(context.Context, []store.Grant) error
 	RecordProgress(context.Context, int64, int64) error
+	RecordReconcile(context.Context, int) error
+	RecordGap(context.Context, int64, int64) (int64, error)
 	Close()
 	CreateSubscription(context.Context, store.Subscription) (store.Subscription, bool, error)
 	ListSubscriptions(context.Context, string) ([]store.Subscription, error)
@@ -153,6 +166,16 @@ type apiStore interface {
 	UpsertNotificationPreferences(context.Context, store.NotificationPreference) (store.NotificationPreference, error)
 	DeleteNotificationPreferences(context.Context, string) error
 	APIKeyValid(ctx context.Context, keyHash string) (bool, error)
+	DeletedGrants(context.Context, int) ([]store.Grant, error)
+	DeletedInstitutions(context.Context, int) ([]store.Institution, error)
+	SoftDeleteGrant(context.Context, int64) (time.Time, error)
+	RestoreGrant(context.Context, int64) error
+	SoftDeleteInstitution(context.Context, string) (time.Time, error)
+	RestoreInstitution(context.Context, string) error
+	PurgeDeleted(context.Context, time.Time) (store.PurgeResult, error)
+	CountDeleted(context.Context) (int64, int64, error)
+	Gaps(context.Context, int) ([]store.Gap, error)
+	GapSummary(context.Context) (store.GapSummary, error)
 }
 
 // New returns a Server whose /api/* routes require credentials: an API key in
@@ -398,12 +421,20 @@ func (s *Server) apiRoutes() []route {
 // /api/* prefix (an alias of /api/v1) and marks their responses deprecated.
 func (s *Server) legacyAPIRoutes() []route {
 	routes := s.apiRoutes()
-	for i, r := range routes {
+	kept := make([]route, 0, len(routes))
+	for _, r := range routes {
+		// /api/admin/* is owned by adminRoutes, which adds authentication and
+		// auditing; aliasing a versioned admin handler here would bypass both.
+		// The bulk import is the one exception: it ships as part of the
+		// versioned surface and stays on the API-key middleware.
+		if strings.HasPrefix(r.pattern, "/admin/") && r.pattern != "/admin/grants/import" {
+			continue
+		}
 		r.pattern = "/api" + r.pattern
 		r.handler = legacyDeprecationHeader(r.handler)
-		routes[i] = r
+		kept = append(kept, r)
 	}
-	return routes
+	return kept
 }
 
 // versionedRoutes mounts the API handler set under /api/<version>.
@@ -508,6 +539,15 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"PUT /api/v1/notification-preferences/{address}",
 			"DELETE /api/v1/notification-preferences/{address}",
 			"GET /api/v2/* (same routes, next breaking-change line)",
+			"GET /api/admin/dashboard",
+			"GET /api/admin/gaps",
+			"GET /api/admin/grants/deleted",
+			"DELETE /api/admin/grants/{id}",
+			"POST /api/admin/grants/{id}/restore",
+			"GET /api/admin/institutions/deleted",
+			"DELETE /api/admin/institutions/{address}",
+			"POST /api/admin/institutions/{address}/restore",
+			"POST /api/admin/purge",
 			"POST /api/admin/reconcile",
 			"GET /api/admin/audit?limit=&cursor=",
 			"POST /api/admin/reload",

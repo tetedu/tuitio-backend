@@ -27,6 +27,30 @@ import (
 	"github.com/tetedu/tuitio-backend/internal/webhook"
 )
 
+// runPurgeLoop removes soft-deleted rows once their retention period has passed.
+// It runs hourly: retention is measured in days, so an hour of slack costs
+// nothing and keeps the delete load trivial.
+func runPurgeLoop(ctx context.Context, st *store.Store, retention time.Duration) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			res, err := st.PurgeDeleted(ctx, time.Now().Add(-retention))
+			if err != nil {
+				slog.Default().ErrorContext(ctx, "purge soft-deleted rows", "error", err)
+				continue
+			}
+			if res.GrantsPurged+res.InstitutionsPurged > 0 {
+				slog.Default().InfoContext(ctx, "purged soft-deleted rows",
+					"grants", res.GrantsPurged, "institutions", res.InstitutionsPurged, "terms", res.TermsPurged)
+			}
+		}
+	}
+}
+
 func main() {
 	log.SetDefault(log.New(os.Getenv("LOG_FORMAT")))
 
@@ -89,6 +113,7 @@ func main() {
 	// client stall never backs up the indexer.
 	broker := activity.NewBroker(256)
 	ix.SetBroker(broker)
+
 	// Webhook dispatcher: queues signed deliveries for grant state changes and
 	// retries failures with exponential backoff.
 	webhooks := webhook.New(st, webhook.Options{
@@ -97,6 +122,21 @@ func main() {
 		Poll:        time.Duration(cfg.WebhookPollSeconds) * time.Second,
 	})
 	ix.SetWebhookService(webhooks)
+
+	// Outbound activity webhooks: when WEBHOOK_URL is set, every recorded
+	// activity is also queued and posted by a background sender. With no URL the
+	// queue is disabled and costs nothing.
+	activityQueue := webhook.NewQueue(cfg.WebhookURL, cfg.WebhookQueueSize)
+	if activityQueue.Enabled() {
+		ix.SetWebhookQueue(activityQueue)
+		go activityQueue.Run(ctx)
+		slog.Default().Info("webhook delivery enabled", "queue_size", cfg.WebhookQueueSize)
+	}
+
+	// Automatic purge of soft-deleted rows whose retention period has passed.
+	if cfg.SoftDeleteRetentionSeconds > 0 {
+		go runPurgeLoop(ctx, st, time.Duration(cfg.SoftDeleteRetentionSeconds)*time.Second)
+	}
 	// Simulation needs an existing account to name as the transaction source;
 	// it neither signs nor submits, so any funded address works.
 	reconcileSource := os.Getenv("RECONCILE_SOURCE")
@@ -184,8 +224,13 @@ func main() {
 
 	apiServer := api.New(st).WithResponseCache(cfg.APICacheTTL, cfg.APICacheRouteTTLs).
 		SetActivityBroker(broker).
-		WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds) * time.Second).
-		WithDBPoolReadiness(cfg.DBReadyMinAvailableConns)
+		WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds)*time.Second).
+		WithDBPoolReadiness(cfg.DBReadyMinAvailableConns).
+		WithTimeouts(cfg.RequestTimeoutShort, cfg.RequestTimeoutMedium, cfg.RequestTimeoutLong).
+		WithRetention(time.Duration(cfg.SoftDeleteRetentionSeconds) * time.Second).
+		SetProber(client).
+		SetWebhookQueue(activityQueue).
+		WithAdminTokens(cfg.AdminTokens)
 	ix.SetCacheInvalidator(apiServer.CacheInvalidator())
 	if cfg.AuthEnabled {
 		apiServer = apiServer.WithAuth(api.AuthConfig{
