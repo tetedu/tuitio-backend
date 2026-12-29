@@ -97,6 +97,7 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read schema_migrations: %w", err)
 	}
+	rows.Close()
 
 	for _, m := range loadMigrations() {
 		if applied[m.version] {
@@ -119,6 +120,16 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("commit migration %s: %w", m.name, err)
 		}
+	}
+	return nil
+}
+
+func migratePool(ctx context.Context, pool *pgxpool.Pool) error {
+	if err := runMigrations(ctx, pool); err != nil {
+		return err
+	}
+	if _, err := pool.Exec(ctx, schema+auditSchema); err != nil {
+		return fmt.Errorf("apply current schema: %w", err)
 	}
 	return nil
 }

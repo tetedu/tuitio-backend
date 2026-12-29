@@ -143,7 +143,8 @@ func checkSQL(fset *token.FileSet, files []*ast.File) (calls int, problems []str
 					return true
 				}
 				calls++
-				if !constantSQL(sql, consts, assigned, builders, tainted, map[string]bool{}) {
+				if !constantSQL(sql, consts, assigned, builders, tainted, map[string]bool{}) &&
+					!isEmbeddedMigrationSQL(decl, sel, sql) {
 					problems = append(problems, fmt.Sprintf("%s: SQL passed to %s is not built only from constants", fset.Position(call.Pos()), sel.Sel.Name))
 				}
 				return true
@@ -151,6 +152,19 @@ func checkSQL(fset *token.FileSet, files []*ast.File) (calls int, problems []str
 		}
 	}
 	return calls, problems
+}
+
+func isEmbeddedMigrationSQL(decl ast.Decl, method *ast.SelectorExpr, sql ast.Expr) bool {
+	fn, ok := decl.(*ast.FuncDecl)
+	if !ok || fn.Name.Name != "runMigrations" || method.Sel.Name != "Exec" {
+		return false
+	}
+	field, ok := sql.(*ast.SelectorExpr)
+	if !ok || field.Sel.Name != "contents" {
+		return false
+	}
+	receiver, ok := field.X.(*ast.Ident)
+	return ok && receiver.Name == "m"
 }
 
 // localValues collects every expression assigned to each identifier inside decl.
@@ -336,15 +350,16 @@ func isStringsBuilder(t ast.Expr) bool {
 // SQL they were given straight to pgx without building any of it. Their
 // callers are checked instead: `queryRead` and `queryRowRead` are themselves
 // treated as query calls, and `fallbackRow` only replays what `queryRowRead`
-// was given. `Migrate` executes the embedded migration files, which are
-// compiled into the binary rather than assembled at run time.
+// was given. `runMigrations` is not in this list: it is checked like any other
+// function, with isEmbeddedMigrationSQL permitting only the one statement that
+// executes an embedded migration file.
 func passesSQLThrough(decl ast.Decl) bool {
 	fn, ok := decl.(*ast.FuncDecl)
 	if !ok {
 		return false
 	}
 	switch fn.Name.Name {
-	case "queryRead", "queryRowRead", "runMigrations":
+	case "queryRead", "queryRowRead":
 		return true
 	}
 	if fn.Recv == nil || len(fn.Recv.List) != 1 {

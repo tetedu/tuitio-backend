@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -39,6 +40,15 @@ func main() {
 	registry := getenv("REGISTRY_CONTRACT", "CCTZVSPMIYEA4X2Z6UP5IPIO2HBIZWHLV37OUDBV32YUCP64JNIPBCPO")
 	escrow := getenv("ESCROW_CONTRACT", "CDPGTHO2O7LTURTJF7L7ZZZTZCXPNABAPGVRDMBYIJ737R6O3DOPWJ34")
 	apiPort := getenv("PORT", "8080")
+	postgresPort := uint32(defaultPort)
+	if raw := os.Getenv("DEVSTACK_POSTGRES_PORT"); raw != "" {
+		port, err := strconv.ParseUint(raw, 10, 16)
+		if err != nil || port == 0 {
+			slog.Default().Error("invalid DEVSTACK_POSTGRES_PORT", "value", raw)
+			os.Exit(1)
+		}
+		postgresPort = uint32(port)
+	}
 
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		slog.Default().Error("mkdir failed", "dir", dataDir, "error", err)
@@ -49,7 +59,7 @@ func main() {
 			RuntimePath(dataDir).
 			DataPath(dataDir + "/data").
 			Username("tuitio").Password("tuitio").Database("tuitio").
-			Port(defaultPort),
+			Port(postgresPort),
 	)
 	if err := pg.Start(); err != nil {
 		slog.Default().Error("start postgres failed", "error", err)
@@ -64,7 +74,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	dbURL := "postgres://tuitio:tuitio@localhost:54329/tuitio?sslmode=disable"
+	dbURL := "postgres://tuitio:tuitio@localhost:" + strconv.FormatUint(uint64(postgresPort), 10) + "/tuitio?sslmode=disable"
 	st, err := store.Connect(ctx, dbURL)
 	if err != nil {
 		slog.Default().Error("store connect failed", "error", err)
@@ -94,7 +104,7 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 	go func() {
-		slog.Default().Info("devstack api up", "port", apiPort, "postgres_port", defaultPort)
+		slog.Default().Info("devstack api up", "port", apiPort, "postgres_port", postgresPort)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Default().Error("listen failed", "error", err)
 			os.Exit(1)
