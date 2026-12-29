@@ -279,7 +279,6 @@ creates these explicit indexes:
 
 | Index | Table | Columns and order | Purpose |
 |---|---|---|---|
-| `activity_ledger_idx` | `activity` | (`ledger` DESC) | Recent activity ordering |
 | `activity_id_idx` | `activity` | (`id`) | Unique; the Server-Sent Events replay cursor |
 | `activity_replay_idx` | `activity` | (`id`, `contract`, `event`) | Replaying a filtered stream from a `Last-Event-ID` |
 | `grants_sponsor_idx` | `grants` | (`sponsor`, `grant_id` DESC) | Sponsor filter and grant ordering |
@@ -289,7 +288,7 @@ creates these explicit indexes:
 | `institutions_deleted_idx` | `institutions` | (`deleted_at`) WHERE `deleted_at IS NOT NULL` | Soft-delete review and purge |
 | `grants_deleted_idx` | `grants` | (`deleted_at`) WHERE `deleted_at IS NOT NULL` | Soft-delete review and purge |
 | `indexer_gaps_detected_idx` | `indexer_gaps` | (`detected_at` DESC) | Newest gaps first |
-| `activity_ledger_seen_at_idx` | `activity` | (`ledger` DESC, `seen_at` DESC) | Activity feed ordering within a ledger |
+| `activity_ledger_seen_at_idx` | `activity` | (`ledger` DESC, `seen_at` DESC) | Activity feed ordering within a ledger; supersedes the narrower `activity_ledger_idx`, which the schema drops |
 | `activity_grant_idx` | `activity` | ((`payload->>'GrantID'`)) | Activity for one grant |
 | `activity_grant_id_idx` | `activity` | ((`payload->>'GrantID'`), `ledger`, `event_id`) | Activity for one grant, in order, keyset-paginated |
 | `grants_beneficiary_idx` | `grants` | (`beneficiary`, `grant_id` DESC) | Beneficiary filter and grant ordering |
