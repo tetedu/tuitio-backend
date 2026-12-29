@@ -736,13 +736,15 @@ func TestReadyzReflectsIndexerProgress(t *testing.T) {
 	}
 	expectNotReady("indexer stale")
 
-	// Losing the database fails readiness but not liveness.
+	// Losing the database fails readiness but not liveness: a restart cannot
+	// reach an unreachable database, so /healthz stays 200. See
+	// TestHealthzIsPureLiveness.
 	srv.store.Close()
 	expectNotReady("database unavailable")
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Errorf("healthz with the database down = %d, want 503", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Errorf("healthz with the database down = %d, want 200", rec.Code)
 	}
 }
 

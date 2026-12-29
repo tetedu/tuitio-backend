@@ -244,7 +244,7 @@ func (s *Server) WithResponseCache(defaultTTL time.Duration, routeTTLs map[strin
 }
 
 // SetRPCClient attaches the Soroban RPC client that backs GET /healthz/rpc.
-// Without it the endpoint reports 503, matching how GET /healthz reports 503
+// Without it the endpoint reports 503, matching how GET /readyz reports 503
 // without a store.
 func (s *Server) SetRPCClient(c rpcPinger) *Server {
 	s.rpc = c

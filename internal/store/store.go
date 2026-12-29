@@ -730,6 +730,15 @@ func (s *Store) Apply(ctx context.Context, events []Applied, cursor int64) error
 		}
 		i++
 	}
+	// Subscribers are notified from the un-flattened events, so a composite
+	// event yields one notification rather than one per write, and only after
+	// every write has landed: enqueueNotifications resolves a term event's
+	// institution out of the read model.
+	for _, e := range events {
+		if err := enqueueNotifications(ctx, tx, e); err != nil {
+			return fmt.Errorf("enqueue notifications for %s ledger %d: %w", e.Event, e.Ledger, err)
+		}
+	}
 	if _, err := tx.Exec(ctx, `UPDATE indexer_state SET cursor_ledger = $1 WHERE id = 1`, cursor); err != nil {
 		return err
 	}

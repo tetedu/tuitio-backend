@@ -16,7 +16,8 @@ curl -fsS "$API_URL/api/indexer"
 curl -fsS "$API_URL/metrics"
 ```
 
-- `/healthz` checks that the process and database are available.
+- `/healthz` is a pure liveness probe: it answers 200 whenever the process can
+  serve HTTP, and checks no dependency. Database trouble shows up on `/readyz`.
 - `/readyz` also checks that the indexer has made recent progress. Its default
   freshness limit is 120 seconds (`READINESS_MAX_STALE_SECONDS`).
 - `/api/indexer` reports cursor, chain tip, lag, staleness, skipped history, and
@@ -47,8 +48,9 @@ request in the logs.
 
 ### Symptoms
 
-- `/healthz` returns `503` with `database unavailable`; `/readyz` may return
-  `503` with the same reason.
+- `/readyz` returns `503` with `database unavailable`. `/healthz` stays `200`:
+  it is liveness only, and restarting the instance would not bring the
+  database back.
 - Database-backed requests fail or return `500`.
 - Startup logs contain `database not ready, retrying` followed by
   `store connect failed`, or errors such as a DNS lookup failure, connection
