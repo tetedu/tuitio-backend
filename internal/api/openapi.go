@@ -11,8 +11,10 @@ import (
 // and fail if the two drift.
 func openAPISpec() map[string]any {
 	paths := openAPIPaths()
-	// Every /api/ route requires one of the two credentials (authentication is
-	// on by default). The spec records both so a generated client can offer them.
+	// Reads of the public index accept either credential but need neither
+	// (the empty requirement), unless the server sets AUTH_REQUIRE_READS;
+	// /api/admin/ reads always need one. The spec records both so a generated
+	// client can offer them.
 	for path, item := range paths {
 		if !strings.HasPrefix(path, "/api/") {
 			continue
@@ -25,10 +27,14 @@ func openAPISpec() map[string]any {
 		if !ok {
 			continue
 		}
-		op["security"] = []map[string]any{
+		security := []map[string]any{
 			{"bearerAuth": []string{}},
 			{"apiKeyAuth": []string{}},
 		}
+		if !strings.HasPrefix(path, "/api/admin/") {
+			security = append(security, map[string]any{})
+		}
+		op["security"] = security
 		if responses, ok := op["responses"].(map[string]any); ok {
 			responses["401"] = problemResponse()
 		}

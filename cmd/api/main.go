@@ -238,6 +238,8 @@ func main() {
 			Issuer:   cfg.AuthIssuer,
 			Audience: cfg.AuthAudience,
 			APIKeys:  st,
+
+			RequireAuthForReads: cfg.AuthRequireReads,
 		})
 	} else {
 		apiServer = apiServer.WithoutAuth()

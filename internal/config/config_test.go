@@ -103,8 +103,20 @@ func TestAuthIsEnabledByDefault(t *testing.T) {
 	if !cfg.AuthEnabled {
 		t.Error("AuthEnabled = false, want true when AUTH_ENABLED is unset")
 	}
+	if cfg.AuthRequireReads {
+		t.Error("AuthRequireReads = true, want false when AUTH_REQUIRE_READS is unset")
+	}
+	if cfg.AuthMode() != "api-key only, public reads" {
+		t.Errorf("AuthMode = %q, want %q", cfg.AuthMode(), "api-key only, public reads")
+	}
+
+	t.Setenv("AUTH_REQUIRE_READS", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
 	if cfg.AuthMode() != "api-key only" {
-		t.Errorf("AuthMode = %q, want %q", cfg.AuthMode(), "api-key only")
+		t.Errorf("AuthMode = %q, want %q with AUTH_REQUIRE_READS=true", cfg.AuthMode(), "api-key only")
 	}
 }
 

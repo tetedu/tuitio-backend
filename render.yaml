@@ -4,7 +4,6 @@ services:
     runtime: docker
     plan: free
     region: oregon
-    healthCheckPath: /healthz
     domains: []
     healthCheckPath: /readyz
     envVars:
@@ -15,11 +14,11 @@ services:
       - key: SOROBAN_RPC_URL
         value: https://soroban-testnet.stellar.org
       - key: REGISTRY_CONTRACT
-        value: CCTZVSPMIYEA4X2Z6UP5IPIO2HBIZWHLV37OUDBV32YUCP64JNIPBCPO
+        value: CAYSA7HQR5BIN4LO7GWCL5ASHFKB4Q4VVQRF7A7S3E7QUO2MNCZQHW7D
       - key: ESCROW_CONTRACT
-        value: CDPGTHO2O7LTURTJF7L7ZZZTZCXPNABAPGVRDMBYIJ737R6O3DOPWJ34
+        value: CCYRCDGRPPUWPBANLAXC2HCUHOBAFQDH4KWNOS7XULNM52GD5F6K47YD
       - key: START_LEDGER
-        value: "0"
+        value: "6529050"
       - key: INDEXER_ENABLED
         value: "true"
       - key: ALLOWED_ORIGINS

@@ -41,7 +41,8 @@ type Config struct {
 	WebhookMaxAttempts       int
 	WebhookBaseBackoffSecs   int
 	WebhookPollSeconds       int
-	AuthEnabled              bool   // require credentials on /api/*
+	AuthEnabled              bool   // require credentials on /api/* writes and admin routes
+	AuthRequireReads         bool   // also require credentials on GET/HEAD of the read API
 	AuthJWKSURL              string // RS256 JWKS endpoint; empty disables JWT
 	AuthIssuer               string // optional expected iss claim
 	AuthAudience             string // optional expected aud claim
@@ -278,6 +279,13 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("AUTH_ENABLED must be a boolean")
 	}
 	c.AuthEnabled = authEnabled
+	// Reads of the public index are open unless AUTH_REQUIRE_READS=true;
+	// writes and /api/admin/ always need credentials while auth is enabled.
+	requireReads, err := strconv.ParseBool(getenv("AUTH_REQUIRE_READS", "false"))
+	if err != nil {
+		return c, fmt.Errorf("AUTH_REQUIRE_READS must be a boolean")
+	}
+	c.AuthRequireReads = requireReads
 	c.AuthJWKSURL = strings.TrimSpace(os.Getenv("AUTH_JWKS_URL"))
 	c.AuthIssuer = strings.TrimSpace(os.Getenv("AUTH_ISSUER"))
 	c.AuthAudience = strings.TrimSpace(os.Getenv("AUTH_AUDIENCE"))
@@ -338,10 +346,14 @@ func (c Config) AuthMode() string {
 	if !c.AuthEnabled {
 		return "disabled"
 	}
+	mode := "jwt+api-key"
 	if c.AuthJWKSURL == "" {
-		return "api-key only"
+		mode = "api-key only"
 	}
-	return "jwt+api-key"
+	if !c.AuthRequireReads {
+		mode += ", public reads"
+	}
+	return mode
 }
 
 // minAdminTokenLen rejects tokens short enough to guess.
