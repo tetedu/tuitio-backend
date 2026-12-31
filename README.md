@@ -540,6 +540,26 @@ available. Add custom DNS names to the proxy service's `domains` list in
    the proxy's environment variables only when a candidate API deployment is
    ready.
 
+### Changing the contract IDs
+
+After a contract redeploy, set the new `REGISTRY_CONTRACT` and
+`ESCROW_CONTRACT`. Set `START_LEDGER` to a ledger at or before the new
+contracts' deployment, then redeploy. You don't need to touch the database.
+On boot the indexer compares the configured contracts with the ones the read
+model was built from, recorded in `indexer_state.contracts`. If they differ,
+it clears the indexed tables and re-reads from `START_LEDGER`:
+
+- **Cleared:** institutions, grants, terms, reviews, activity, dead letters and
+  the gap log.
+- **Kept:** API keys, webhook and notification subscriptions, notification
+  preferences and the admin audit log.
+
+Without the reset, the new contract's grant ids (which start from 0 again)
+would collide with the old contract's rows. A database from before the
+recorded set existed is reset when its activity names a contract that is not
+configured. Only an instance with the indexer enabled runs the check, so a
+canary with `INDEXER_ENABLED=false` sharing the database never triggers it.
+
 Keep the API and database in the same Render region. The default free Postgres
 plan expires after 30 days; choose a paid plan for a persistent environment.
 

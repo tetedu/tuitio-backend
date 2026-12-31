@@ -89,6 +89,7 @@ func (ix *Indexer) SetGapHandler(f func(ctx context.Context)) {
 
 // Run blocks until the context is cancelled.
 func (ix *Indexer) Run(ctx context.Context) {
+	ix.resetIfContractsChanged(ctx)
 	ix.initCursor(ctx)
 	ticker := time.NewTicker(ix.poll)
 	defer ticker.Stop()
@@ -98,6 +99,26 @@ func (ix *Indexer) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+	}
+}
+
+// resetIfContractsChanged rebuilds the read model from scratch when the
+// configured contracts differ from the ones it was indexed from, such as after
+// a contract redeploy. Without it the new contract's grant ids collide with the
+// old contract's rows. See store.ResetIfContractsChanged. It runs before
+// initCursor, so a reset is followed by a backfill from START_LEDGER.
+func (ix *Indexer) resetIfContractsChanged(ctx context.Context) {
+	res, err := ix.store.ResetIfContractsChanged(ctx, ix.contracts)
+	if err != nil {
+		slog.Default().ErrorContext(ctx, "indexer contract check", "error", err)
+		os.Exit(1)
+	}
+	if res.Reset {
+		slog.Default().WarnContext(ctx, "indexed contracts changed; read model cleared for a rebuild",
+			"previous", res.Previous, "configured", store.ContractSet(ix.contracts), "start_ledger", ix.startLedger)
+		if ix.invalidateCache != nil {
+			ix.invalidateCache("institutions", "grants", "activity", "stats")
 		}
 	}
 }

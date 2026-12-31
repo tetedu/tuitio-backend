@@ -333,6 +333,9 @@ ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS last_gap_to BIGINT;
 ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS last_gap_at TIMESTAMPTZ;
 ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS last_reconcile_at TIMESTAMPTZ;
 ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS last_reconcile_repairs INT;
+-- The contract IDs the read model was built from, sorted and comma-joined.
+-- See Store.ResetIfContractsChanged.
+ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS contracts TEXT;
 
 CREATE TABLE IF NOT EXISTS institutions (
     address       TEXT PRIMARY KEY,
