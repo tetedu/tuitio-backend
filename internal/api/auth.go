@@ -43,6 +43,12 @@ type AuthConfig struct {
 	Client       *http.Client
 	JWKSCacheTTL time.Duration
 	Now          func() time.Time
+	// RequireAuthForReads extends the credential requirement to GET and HEAD
+	// requests on the public read API. By default those are open: they serve
+	// an index of public on-chain state that anyone can already read from the
+	// network, and the public web app reads them without credentials. Writes
+	// and every /api/admin/ route require credentials either way.
+	RequireAuthForReads bool
 }
 
 type authConfig struct {
@@ -53,6 +59,8 @@ type authConfig struct {
 	client   *http.Client
 	ttl      time.Duration
 	now      func() time.Time
+
+	requireReads bool
 
 	mu        sync.Mutex
 	cached    map[string]*rsa.PublicKey
@@ -70,6 +78,8 @@ func newAuthConfig(cfg AuthConfig) *authConfig {
 		ttl:      cfg.JWKSCacheTTL,
 		now:      cfg.Now,
 		cached:   make(map[string]*rsa.PublicKey),
+
+		requireReads: cfg.RequireAuthForReads,
 	}
 	if a.client == nil {
 		a.client = &http.Client{Timeout: 5 * time.Second}
@@ -119,12 +129,21 @@ func (s *Server) WithoutAuth() *Server {
 // RS256 bearer JWT or an X-API-Key header. It is installed by default in New.
 // Probes, the service descriptor, the OpenAPI document and /metrics stay public
 // so platform health checks and docs do not need credentials.
+//
+// Anonymous GET and HEAD requests to the read API pass unless
+// RequireAuthForReads is set; see publicRead. A request that does present
+// credentials always has them checked, so a revoked key fails rather than
+// silently falling back to anonymous access.
 func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	if s.auth == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.auth.publicRead(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -142,6 +161,23 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// publicRead reports whether r may proceed without credentials: an anonymous
+// GET or HEAD outside /api/admin/, on a server that has not opted into
+// RequireAuthForReads.
+func (a *authConfig) publicRead(r *http.Request) bool {
+	if a.requireReads {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/admin/") {
+		return false
+	}
+	return strings.TrimSpace(r.Header.Get("Authorization")) == "" &&
+		strings.TrimSpace(r.Header.Get("X-API-Key")) == ""
 }
 
 // authorize accepts a request when any credential it presents succeeds, so a

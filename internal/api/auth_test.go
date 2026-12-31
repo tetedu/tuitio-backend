@@ -107,7 +107,12 @@ func authTestServer(t *testing.T, cfg AuthConfig, next http.Handler) http.Handle
 
 func doAuthRequest(t *testing.T, h http.Handler, path string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, path, nil)
+	return doAuthMethod(t, h, http.MethodGet, path, headers)
+}
+
+func doAuthMethod(t *testing.T, h http.Handler, method, path string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, nil)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -117,7 +122,7 @@ func doAuthRequest(t *testing.T, h http.Handler, path string, headers map[string
 }
 
 func TestAuthRejectsMissingCredentials(t *testing.T) {
-	h := authTestServer(t, AuthConfig{APIKeys: fakeKeys{}}, nil)
+	h := authTestServer(t, AuthConfig{APIKeys: fakeKeys{}, RequireAuthForReads: true}, nil)
 	rec := doAuthRequest(t, h, "/api/stats", nil)
 
 	if rec.Code != http.StatusUnauthorized {
@@ -235,29 +240,70 @@ func TestAuthRequiredByDefault(t *testing.T) {
 	h := srv.AuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	rec := doAuthRequest(t, h, "/api/stats", nil)
-	if rec.Code != http.StatusUnauthorized {
-		t.Errorf("status = %d, want 401 on a default server", rec.Code)
-	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/problem+json" {
-		t.Errorf("content-type = %q, want application/problem+json", ct)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/grants"},
+		{http.MethodDelete, "/api/admin/grants/1"},
+		{http.MethodGet, "/api/admin/dashboard"},
+	} {
+		rec := doAuthMethod(t, h, tc.method, tc.path, nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s: status = %d, want 401 on a default server", tc.method, tc.path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/problem+json" {
+			t.Errorf("%s %s: content-type = %q, want application/problem+json", tc.method, tc.path, ct)
+		}
 	}
 }
 
 func TestAuthDefaultChainProtectsAPIRoutesOnly(t *testing.T) {
 	h := New(nil).RoutesWithCORS(nil)
-	if rec := doAuthRequest(t, h, "/api/stats", nil); rec.Code != http.StatusUnauthorized {
-		t.Errorf("/api/stats: status = %d, want 401", rec.Code)
+	if rec := doAuthMethod(t, h, http.MethodPost, "/api/admin/purge", nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("POST /api/admin/purge: status = %d, want 401", rec.Code)
 	}
 	for _, path := range []string{"/", "/openapi.json"} {
 		if rec := doAuthRequest(t, h, path, nil); rec.Code != http.StatusOK {
 			t.Errorf("%s: status = %d, want 200", path, rec.Code)
 		}
 	}
-	for _, path := range []string{"/healthz", "/readyz", "/metrics"} {
+	for _, path := range []string{"/healthz", "/readyz", "/metrics", "/api/stats"} {
 		if rec := doAuthRequest(t, h, path, nil); rec.Code == http.StatusUnauthorized {
 			t.Errorf("%s: status = 401, want public", path)
 		}
+	}
+}
+
+func TestAuthPublicReadsAreAnonymousGetsOnly(t *testing.T) {
+	h := authTestServer(t, AuthConfig{APIKeys: fakeKeys{}}, nil)
+	for _, path := range []string{"/api/stats", "/api/grants", "/api/v1/grants/1"} {
+		if rec := doAuthMethod(t, h, http.MethodGet, path, nil); rec.Code != http.StatusOK {
+			t.Errorf("GET %s: status = %d, want 200", path, rec.Code)
+		}
+		if rec := doAuthMethod(t, h, http.MethodHead, path, nil); rec.Code != http.StatusOK {
+			t.Errorf("HEAD %s: status = %d, want 200", path, rec.Code)
+		}
+	}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		if rec := doAuthMethod(t, h, method, "/api/webhooks", nil); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s /api/webhooks: status = %d, want 401", method, rec.Code)
+		}
+	}
+	if rec := doAuthMethod(t, h, http.MethodGet, "/api/admin/gaps", nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("GET /api/admin/gaps: status = %d, want 401", rec.Code)
+	}
+}
+
+func TestAuthPublicReadStillChecksPresentedCredentials(t *testing.T) {
+	h := authTestServer(t, AuthConfig{APIKeys: fakeKeys{}}, nil)
+	rec := doAuthRequest(t, h, "/api/stats", map[string]string{"X-API-Key": "revoked-or-unknown"})
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401 for a bad key even on a public read", rec.Code)
+	}
+}
+
+func TestAuthRequireReadsClosesTheReadAPI(t *testing.T) {
+	h := authTestServer(t, AuthConfig{APIKeys: fakeKeys{}, RequireAuthForReads: true}, nil)
+	if rec := doAuthRequest(t, h, "/api/stats", nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401 with RequireAuthForReads", rec.Code)
 	}
 }
 

@@ -35,6 +35,14 @@ func (s *statusRecorder) Flush() {
 	}
 }
 
+// Unwrap exposes the writer underneath, which is what
+// http.NewResponseController follows to reach the connection. Embedding
+// http.ResponseWriter is not enough: without this method the controller
+// cannot find the connection, SetWriteDeadline on the activity stream
+// returns http.ErrNotSupported, and the server's write timeout closes a
+// stream that is meant to stay open.
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
 func (s *Server) RequestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-Id")

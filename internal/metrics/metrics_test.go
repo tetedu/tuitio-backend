@@ -161,16 +161,34 @@ func TestRecordDatabasePoolExportsPressure(t *testing.T) {
 // collectors are registered on Registry, so goroutine counts and GC stats
 // show up on the same scrape as the app's own gauges.
 func TestGoRuntimeCollectorsExposed(t *testing.T) {
+	body := scrape(t, mustServer(t))
+	for _, want := range []string{
+		"go_goroutines",
+		"go_gc_duration_seconds",
+		"go_memstats_alloc_bytes",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics output missing runtime metric %q\n---\n%s", want, body)
+		}
+	}
+}
+
+// TestRecordDatabasePoolStats covers the unlabelled compatibility shim.
+// It writes through to the pool="primary" series, so that is what the
+// scrape must show — an unlabelled expectation can never match.
 func TestRecordDatabasePoolStats(t *testing.T) {
 	RecordDatabasePoolStats(3, 4)
 	body := scrape(t, mustServer(t))
 	for _, want := range []string{
-		"tuitio_db_pool_acquired_connections 3",
-		"tuitio_db_pool_max_connections 4",
+		`tuitio_db_pool_acquired_connections{pool="primary"} 3`,
+		`tuitio_db_pool_max_connections{pool="primary"} 4`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("expected %q, got:\n%s", want, body)
 		}
+	}
+}
+
 func TestSetUnusedIndexCandidates(t *testing.T) {
 	SetUnusedIndexCandidates(3)
 	body := scrape(t, mustServer(t))

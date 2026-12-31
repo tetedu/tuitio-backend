@@ -479,24 +479,32 @@ at least 32 characters; empty disables the admin API), `WEBHOOK_MAX_ATTEMPTS`
 (default 5, doubled per retry), `WEBHOOK_POLL_SECONDS` (default 2),
 `LOG_FORMAT` (JSON by default; set to `text` for human-readable output),
 `LOG_LEVEL` (`debug`, `info`, `warn`, or `error`; defaults to `info`),
-`AUTH_ENABLED` (require credentials on `/api/*`; default `true`),
+`AUTH_ENABLED` (require credentials on `/api/*` writes and `/api/admin/`; default `true`),
+`AUTH_REQUIRE_READS` (also require them on `GET`/`HEAD` of the read API; default `false`),
 `AUTH_JWKS_URL` (RS256 signing keys; leave empty to accept API keys only),
 `AUTH_ISSUER` and `AUTH_AUDIENCE` (optional JWT claim checks).
 
 ### Authentication
 
-`/api/*` requires credentials by default. A request must send either an
-`Authorization: Bearer <JWT>` header with an RS256 token signed by a key in
-`AUTH_JWKS_URL`, or an `X-API-Key` header whose key is active in the
-`api_keys` table. A missing or invalid credential gets `401` with an
-`application/problem+json` body. The root descriptor, probes, `/openapi.json`
-and `/metrics` stay public. Register a key (only its SHA-256 digest is stored)
-with `store.AddAPIKey`, and disable it with `store.RevokeAPIKey`.
+Reads are public; everything else needs credentials. Anonymous `GET` and
+`HEAD` requests to the read API (grants, institutions, stats, activity) are
+served without a key, because they index public on-chain state that anyone can
+already read from the network, and the public web app depends on them. Writes
+(`POST`, `PUT`, `PATCH`, `DELETE`) and every `/api/admin/` route require either
+an `Authorization: Bearer <JWT>` header with an RS256 token signed by a key in
+`AUTH_JWKS_URL`, or an `X-API-Key` header whose key is active in the `api_keys`
+table. A request that presents a credential always has it checked, even on a
+public read, so a revoked key gets `401` rather than anonymous access. A
+missing or invalid credential gets `401` with an `application/problem+json`
+body. Set `AUTH_REQUIRE_READS=true` to put the read API behind credentials too.
+The root descriptor, probes, `/openapi.json` and `/metrics` are always public.
+Register a key (only its SHA-256 digest is stored) with `store.AddAPIKey`, and
+disable it with `store.RevokeAPIKey`.
 
 Set `AUTH_ENABLED=false` only for local development or a deliberately public
 instance. `cmd/devstack` runs with authentication off so the quick-start `curl`
 commands work without a key. A deployed instance that keeps the default needs
-an API key or `AUTH_JWKS_URL` before clients can call `/api/*`.
+an API key or `AUTH_JWKS_URL` before clients can write or call `/api/admin/`.
 
 ## Webhook signing
 

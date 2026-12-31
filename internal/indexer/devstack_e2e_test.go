@@ -67,7 +67,13 @@ func TestDevstackIndexesRPCEventAndServesReadModel(t *testing.T) {
 		t.Fatal("resolve test source path")
 	}
 	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(source), "../.."))
-	binary := filepath.Join(t.TempDir(), "devstack")
+	// Windows will not exec a file without the .exe suffix, and `go build -o`
+	// writes exactly the name it is given.
+	binaryName := "devstack"
+	if runtime.GOOS == "windows" {
+		binaryName += ".exe"
+	}
+	binary := filepath.Join(t.TempDir(), binaryName)
 	buildCtx, buildCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer buildCancel()
 	build := exec.CommandContext(buildCtx, "go", "build", "-o", binary, "./cmd/devstack")

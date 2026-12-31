@@ -16,6 +16,21 @@ import (
 // only: "https://*.example.com" matches "https://app.example.com" and
 // "https://a.b.example.com", but not "https://example.com" or
 // "https://evil-example.com". The opaque "null" origin is always rejected.
+// corsAllowedMethods is the set of methods the API actually routes. It is
+// both what a preflight advertises in Access-Control-Allow-Methods and what
+// the preflight guard accepts, so the two can never drift: advertising a
+// method the guard rejects breaks every browser write at the preflight.
+var corsAllowedMethods = []string{
+	http.MethodGet,
+	http.MethodPost,
+	http.MethodPut,
+	http.MethodDelete,
+	http.MethodOptions,
+}
+
+// corsAllowMethodsHeader is corsAllowedMethods in header form.
+var corsAllowMethodsHeader = strings.Join(corsAllowedMethods, ", ")
+
 type corsMiddleware struct {
 	patterns []originPattern
 	next     http.Handler
@@ -129,6 +144,17 @@ func (p originPattern) matches(o parsedOrigin) bool {
 	return strings.HasSuffix(o.host, suffix) && len(o.host) > len(suffix)
 }
 
+// corsMethodAllowed reports whether a preflight's requested method is one
+// the API routes.
+func corsMethodAllowed(method string) bool {
+	for _, m := range corsAllowedMethods {
+		if method == m {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *corsMiddleware) allowedOrigin(origin string) bool {
 	o, ok := parseOrigin(origin)
 	if !ok {
@@ -148,7 +174,7 @@ func (m *corsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if allowed {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", corsAllowMethodsHeader)
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Request-Id")
 		w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id")
 		w.Header().Set("Access-Control-Max-Age", "86400")
@@ -159,16 +185,19 @@ func (m *corsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		// Preflight: answer only allowed origins requesting an allowed
 		// method; everything else gets the browser's default rejection.
+		// A rejected preflight still answers in the API's problem+json shape,
+		// so an operator reading the response can tell an access-control
+		// refusal from a route that does not exist.
 		if !allowed {
-			w.WriteHeader(http.StatusForbidden)
+			writeError(w, http.StatusForbidden, "origin not allowed")
 			return
 		}
 		if method := r.Header.Get("Access-Control-Request-Method"); method != "" &&
-			method != http.MethodGet && method != http.MethodOptions {
-			w.WriteHeader(http.StatusForbidden)
+			!corsMethodAllowed(method) {
+			writeError(w, http.StatusForbidden, "method not allowed")
 			return
 		}
-		writeError(w, http.StatusForbidden, "origin not allowed")
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	m.next.ServeHTTP(w, r)
