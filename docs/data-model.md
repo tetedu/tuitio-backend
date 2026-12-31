@@ -9,7 +9,7 @@ The Go test `TestDataModelDocsMatchSchema` compares this page's schema checksum
 with the embedded DDL, so changes to the schema require an intentional update
 to this reference. Run `go test ./internal/store` after editing either.
 
-<!-- schema-sha256: 4ec264ba80b1b6115040fcd6176883f8b4d9bb285c03fc9e605388d6c8090999 -->
+<!-- schema-sha256: 6dfb8053d9593cbabca7860368231010f363eaea152ea85402abb558f4dbea36 -->
 
 ## Entity relationship diagram
 
@@ -56,6 +56,7 @@ and last reconciliation. Startup inserts the singleton row with `id = 1`.
 | `last_gap_at` | `TIMESTAMPTZ` | Nullable |
 | `last_reconcile_at` | `TIMESTAMPTZ` | Nullable |
 | `last_reconcile_repairs` | `INT` | Nullable |
+| `contracts` | `TEXT` | Nullable; the sorted, comma-joined contract IDs the read model was built from. A boot with different configured contracts clears the derived tables and re-indexes (see "Changing the contract IDs" in the README) |
 
 ### `institutions`
 

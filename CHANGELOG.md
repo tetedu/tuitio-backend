@@ -13,6 +13,15 @@ link to their tracking issue until a combined PR exists.
 
 ## Unreleased
 
+### 2026-12-31 — Read model rebuilds when the indexed contracts change
+
+- **Non-breaking.** When the configured `REGISTRY_CONTRACT`/`ESCROW_CONTRACT`
+  differ from the contracts the read model was built from, the indexer clears
+  institutions, grants, terms, reviews and activity at boot and re-indexes from
+  `START_LEDGER`. Before this, a redeployed contract's grants collided with the
+  previous contract's rows by grant id, so `/api/grants` mixed the two. API
+  keys, subscriptions and notification preferences are kept.
+
 ### 2026-12-20 — Canary proxy status endpoint
 
 - **Non-breaking.** The separate canary proxy adds `GET /canary/status` for
